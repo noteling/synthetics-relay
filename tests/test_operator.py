@@ -71,7 +71,11 @@ class OperatorCliTest(unittest.TestCase):
     def test_export_metadata_lists_envelopes_without_bodies(self):
         self._mail()
         target = os.path.join(self.data, "export.ndjson")
-        out = run(self.data, "tenant", "export-metadata", self.tenant, target)
+        old_umask = os.umask(0)  # the open() mode, not the caller's umask, makes the export 0o600
+        try:
+            out = run(self.data, "tenant", "export-metadata", self.tenant, target)
+        finally:
+            os.umask(old_umask)
         self.assertIn("3 envelopes", out)
         raw = open(target, "rb").read()
         self.assertNotIn(b"body-canary", raw)
@@ -121,9 +125,12 @@ class OperatorCliTest(unittest.TestCase):
         token = run(self.data, "token", "issue", self.tenant, "relay", A1, "--host", "mini").strip()
         other = run(self.data, "tenant", "add", "Beta").strip()
         other_token = run(self.data, "token", "issue", other, "relay", A1, "--host", "mini").strip()
+        base = os.path.join(self.data, "tenants", self.tenant + ".sqlite3")
+        for leftover in (base + "-wal", base + "-shm"):  # SQLite removes these on a clean close; a crash leaves them
+            with open(leftover, "wb") as fh:
+                fh.write(b"leftover " + SECRET_BODY.encode())
         out = run(self.data, "tenant", "delete", self.tenant, "--confirm", self.tenant)
         self.assertIn("deleted " + self.tenant, out)
-        base = os.path.join(self.data, "tenants", self.tenant + ".sqlite3")
         for path in (base, base + "-wal", base + "-shm"):
             self.assertFalse(os.path.exists(path), path)
         self.assertNotIn(self.tenant, run(self.data, "tenant", "list"))
