@@ -173,11 +173,15 @@ class TenantStore(object):
         if not create and not os.path.exists(self.path):
             raise LookupError("tenant file missing")
         self.conn = _connect(self.path)
-        self.conn.execute("PRAGMA secure_delete=ON")
-        if create:
-            self.conn.executescript(TENANT_SCHEMA)
-            os.chmod(self.path, 0o600)
-        self._upgrade()
+        try:
+            self.conn.execute("PRAGMA secure_delete=ON")
+            if create:
+                self.conn.executescript(TENANT_SCHEMA)
+                os.chmod(self.path, 0o600)
+            self._upgrade()
+        except BaseException:
+            self.conn.close()  # Vesper R1 n5: the caller gets no object to close
+            raise
 
     def _upgrade(self):
         """Vesper M1 (PR #4): files from #1-#3 lack envelopes.answers_envelope. Add it, and backfill it for correlated
