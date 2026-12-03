@@ -10,6 +10,7 @@ import json
 import os
 import sys
 from datetime import datetime, timezone
+from urllib.parse import urlsplit
 
 from .store import Control, TenantStore
 
@@ -55,10 +56,14 @@ def cmd_tenant_export(args, out, stdin):
         except FileExistsError:
             raise SystemExit("tenant export-metadata: %s exists; nothing written" % args.out)
         counts = {"route": 0, "envelope": 0, "question": 0}
-        with os.fdopen(fd, "w", encoding="utf-8") as fh:
-            for item in store.export_metadata():
-                fh.write(json.dumps(item, sort_keys=True, separators=(",", ":")) + "\n")
-                counts[item["type"]] += 1
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                for item in store.export_metadata():
+                    fh.write(json.dumps(item, sort_keys=True, separators=(",", ":")) + "\n")
+                    counts[item["type"]] += 1
+        except BaseException:
+            os.unlink(args.out)  # created by this export (O_EXCL): no partial file is left behind
+            raise
     finally:
         store.close()
     print("exported %d routes, %d envelopes, %d questions to %s"
@@ -119,7 +124,11 @@ def serve_check(public_url, insecure_dev):
     unless --insecure-dev."""
     if insecure_dev:
         return
-    if not public_url or not public_url.startswith("https://"):
+    try:
+        host = urlsplit(public_url).hostname if public_url and public_url.startswith("https://") else None
+    except ValueError:
+        host = None
+    if not host:
         raise SystemExit("serve: --public-url must be an https:// URL (TLS terminated in front of this server); "
                          "use --insecure-dev only for local development")
 

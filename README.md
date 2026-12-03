@@ -50,8 +50,11 @@ relayed), `not_routed` (no route; routes fail closed), `id_conflict` (same id, o
 Question correlation is held by the server: a question's `question_id` is recorded at `send`. A reply's `answers`
 (or an `in_reply_to` naming the question envelope) is only a hint; the server sets the recorded `question_id` when
 the reply comes from the question's recipient, goes to its asker over a route, and the question is still open.
-Otherwise the hint is stripped and the reply is a plain message. A question closes when the asker acks a
-correlated answer (or rejects it as a late reply).
+Otherwise the hint is stripped and the reply is a plain message. When `answers` is present it is the only hint
+tried: an `answers` naming no question strips the reply even if `in_reply_to` names one. A question closes when the
+asker acks a correlated answer (or rejects it as a late reply); only the question envelope that answer named closes.
+A `hop` envelope carries exactly `{question_id, hop: with-manager|with-person|answered-pending-relay, person?,
+since, via}` (person only for with-person); anything else is rejected `bad_hop`.
 
 Retention: unacked mail expires after 7 days (body deleted). Metadata and payload hash are kept 30 days after
 ack, reject or expiry, then purged. Bodies are deleted with `secure_delete` and a WAL checkpoint.

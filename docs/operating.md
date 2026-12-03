@@ -48,6 +48,10 @@ All take `--data DIR` first (in the container: `docker exec <c> python -m relay 
 `serve` does not sweep by itself. Run `sweep` at least daily (host cron or the platform's scheduler, e.g.
 `docker exec <c> python -m relay --data /data sweep`); until it runs, unacked bodies older than 7 days stay on disk.
 
+## Upgrades
+A tenant file is upgraded in place the first time this version opens it (no separate step). Files from before PR #4
+get the `answers_envelope` column, filled in for answers still waiting so that acking them still closes their question.
+
 ## Backups and exports
 - `/data` holds message bodies that are not yet acked. Back it up only if losing in-flight mail matters more than
   keeping bodies off backup media; a restored backup can re-deliver mail that was already acked (the home dedups
@@ -57,3 +61,5 @@ All take `--data DIR` first (in the container: `docker exec <c> python -m relay 
 ## Deleting a tenant
 Disable it first (`tenant disable ID`) so its hosts stop, export its metadata if needed, then
 `tenant delete ID --confirm ID`. The tenant file and its `-wal`/`-shm` files are removed and its tokens deleted.
+The files are unlinked, not overwritten: `secure_delete` covers row deletes only, so unacked bodies still in the
+file stay on disk until the filesystem reuses those blocks. Use encrypted storage for the data volume if that matters.
