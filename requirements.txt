@@ -1,0 +1,5 @@
+# The container's only dependency, pinned by hash (pip install --require-hashes). The app itself is stdlib only.
+# Same pin and hash as synthetics-telemetry's requirements.txt (checked there against the PyPI wheel digest);
+# not re-checked against PyPI in this repo.
+waitress==3.0.2 \
+    --hash=sha256:c56d67fd6e87c2ee598b76abdd4e96cfad1f24cacdea5078d382b1f9d7b5ed2e

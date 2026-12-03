@@ -6,6 +6,7 @@ history. Routes are per tenant and fail closed.
 from __future__ import annotations
 
 import argparse
+import json
 import os
 import sys
 from datetime import datetime, timezone
@@ -39,6 +40,36 @@ def cmd_tenant_list(args, out, stdin):
 
 def cmd_tenant_disable(args, out, stdin):
     _with_control(args, lambda c: c.disable_tenant(args.tenant))
+
+
+def cmd_tenant_export(args, out, stdin):
+    """Metadata only (routes, envelope states and hashes, questions): never a body. New file, mode 0600."""
+    def known(c):
+        if not any(t["id"] == args.tenant for t in c.tenants()):
+            raise ValueError("no such tenant")
+    _with_control(args, known)
+    store = TenantStore(args.data, args.tenant)
+    try:
+        try:
+            fd = os.open(args.out, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        except FileExistsError:
+            raise SystemExit("tenant export-metadata: %s exists; nothing written" % args.out)
+        counts = {"route": 0, "envelope": 0, "question": 0}
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            for item in store.export_metadata():
+                fh.write(json.dumps(item, sort_keys=True, separators=(",", ":")) + "\n")
+                counts[item["type"]] += 1
+    finally:
+        store.close()
+    print("exported %d routes, %d envelopes, %d questions to %s"
+          % (counts["route"], counts["envelope"], counts["question"], args.out), file=out)
+
+
+def cmd_tenant_delete(args, out, stdin):
+    if args.confirm != args.tenant:
+        raise SystemExit("tenant delete: repeat the tenant id with --confirm; nothing deleted")
+    _with_control(args, lambda c: c.delete_tenant(args.tenant))
+    print("deleted %s" % args.tenant, file=out)
 
 
 def cmd_token_issue(args, out, stdin):
@@ -129,6 +160,12 @@ def parser():
     t = tenant.add_parser("list"); t.set_defaults(func=cmd_tenant_list, cmd_name="tenant list")
     t = tenant.add_parser("disable"); t.add_argument("tenant")
     t.set_defaults(func=cmd_tenant_disable, cmd_name="tenant disable")
+    t = tenant.add_parser("export-metadata", help="routes, envelope metadata and questions as NDJSON; no bodies")
+    t.add_argument("tenant"); t.add_argument("out", help="new file (refused if it exists), mode 0600")
+    t.set_defaults(func=cmd_tenant_export, cmd_name="tenant export-metadata")
+    t = tenant.add_parser("delete", help="removes the tenant's file, tokens and routes; irreversible")
+    t.add_argument("tenant"); t.add_argument("--confirm", required=True, help="the tenant id again")
+    t.set_defaults(func=cmd_tenant_delete, cmd_name="tenant delete")
 
     token = sub.add_parser("token").add_subparsers(dest="sub", required=True)
     t = token.add_parser("issue"); t.add_argument("tenant"); t.add_argument("kind", choices=["relay"])

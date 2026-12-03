@@ -61,9 +61,14 @@ class PinTest(unittest.TestCase):
         names |= {"TenantScope." + n for n, obj in vars(tenancy.TenantScope).items() if inspect.isfunction(obj)}
         self.assertEqual(sorted(names - set(pin["same"]) - set(pin["changed"])), [])
 
+    def test_delete_tenant_is_vendored_as_changed(self):
+        """R2 vendors telemetry's delete_tenant without its viewer/session deletes, so it is `changed`, not absent."""
+        pin = read_pin()
+        self.assertIn("Control.delete_tenant", pin["changed"])
+        self.assertNotIn("Control.delete_tenant", pin["absent"])
+
     def test_absent_telemetry_functions_are_absent_here(self):
         pin = read_pin()
-        self.assertIn("Control.delete_tenant", pin["absent"])
         for name in pin["absent"]:
             obj = tenancy
             for part in name.split("."):

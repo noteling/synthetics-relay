@@ -5,7 +5,8 @@ telemetry/contract.py (format_ts/parse_ts) at the commit in TELEMETRY_PIN. Diffe
 - one token kind, `relay`, issued per (employee, host): the label is the employee ID and a `host` column names the
   computer, so one host's token can be revoked alone;
 - no viewers, sessions or cookies (the relay has no HTML; visibility belongs to telemetry);
-- token prefix `rly_` instead of `tlm_`.
+- token prefix `rly_` instead of `tlm_`;
+- `delete_tenant` without the viewer and session deletes (R2).
 The tenant comes only from the bearer token, never from the URL, query or body.
 """
 from __future__ import annotations
@@ -107,6 +108,29 @@ class Control(object):
             "VALUES (?, ?, ?, ?, ?, ?, ?)",
             ("k_" + secrets.token_hex(8), tenant_id, kind, label, host, token_sha(token), format_ts(_now())))
         return token
+
+    def delete_tenant(self, tenant_id):
+        """Remove a tenant: its control rows (tokens) and its file (routes, envelopes, questions). Irreversible.
+        Telemetry's version, without its viewers and sessions (the relay has none)."""
+        if not TENANT_ID_RE.match(tenant_id or ""):
+            raise ValueError("bad tenant id")
+        conn = self.conn
+        conn.execute("BEGIN IMMEDIATE")
+        try:
+            if not conn.execute("SELECT 1 FROM tenants WHERE id = ?", (tenant_id,)).fetchone():
+                raise ValueError("no such tenant")
+            conn.execute("DELETE FROM tokens WHERE tenant_id = ?", (tenant_id,))
+            conn.execute("DELETE FROM tenants WHERE id = ?", (tenant_id,))
+            conn.execute("COMMIT")
+        except BaseException:
+            conn.execute("ROLLBACK")
+            raise
+        base = os.path.join(self.data_dir, "tenants", tenant_id + ".sqlite3")
+        for path in (base, base + "-wal", base + "-shm"):
+            try:
+                os.remove(path)
+            except FileNotFoundError:
+                pass
 
     def revoke_token(self, token):
         self.conn.execute("UPDATE tokens SET revoked_at = ? WHERE sha256 = ? AND revoked_at IS NULL",

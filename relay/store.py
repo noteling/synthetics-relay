@@ -28,6 +28,11 @@ EXPIRE_AFTER = timedelta(days=7)
 KEEP_AFTER = timedelta(days=30)
 MAILBOX_CAP = 1000
 
+# The operator's export-metadata reads these columns only: never body, meta (thread, project, hop...) or answers.
+EXPORT_ENVELOPE_COLUMNS = ("id", "sender", "recipient", "kind", "state", "payload_sha256", "created_at", "fetched_at",
+                           "done_at", "event_id", "error", "correlated", "late_reply")
+EXPORT_QUESTION_COLUMNS = ("envelope_id", "asker", "recipient", "question_id", "state", "created_at")
+
 REQUIRED = ("v", "id", "from", "to", "kind", "sent_at", "body")
 OPTIONAL = ("thread", "in_reply_to", "question_id", "answers", "recipient_work_id", "project", "level", "hop")
 
@@ -350,6 +355,22 @@ class TenantStore(object):
         if forgot:
             self._forget_bodies()
         return {"results": results}
+
+    # ---- operator export --------------------------------------------------------------------------
+    def export_metadata(self):
+        """Routes, envelope metadata and questions, one dict per line, in that order. No body, ever (T8)."""
+        for sender, recipient, created_at in self.conn.execute(
+                "SELECT sender, recipient, created_at FROM routes ORDER BY sender, recipient"):
+            yield {"type": "route", "sender": sender, "recipient": recipient, "created_at": created_at}
+        for row in self.conn.execute("SELECT %s FROM envelopes ORDER BY seq" % ", ".join(EXPORT_ENVELOPE_COLUMNS)):
+            item = {"type": "envelope"}
+            item.update(zip(EXPORT_ENVELOPE_COLUMNS, row))
+            yield item
+        for row in self.conn.execute("SELECT %s FROM questions ORDER BY created_at, envelope_id"
+                                     % ", ".join(EXPORT_QUESTION_COLUMNS)):
+            item = {"type": "question"}
+            item.update(zip(EXPORT_QUESTION_COLUMNS, row))
+            yield item
 
     # ---- status -------------------------------------------------------------------------------
     def status(self, ids, label):
