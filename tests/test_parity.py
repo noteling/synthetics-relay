@@ -43,7 +43,7 @@ class PinTest(unittest.TestCase):
         pin = read_pin()
         self.assertRegex(pin["commit"], r"^[0-9a-f]{40}$")
         self.assertEqual(sorted(pin["files"]), ["telemetry/auth.py", "telemetry/store.py"])
-        self.assertIn("Control.lookup", pin["same"])
+        self.assertIn("Control.disable_tenant", pin["same"])
         self.assertIn("Control.revoke_token", pin["same"])
 
 

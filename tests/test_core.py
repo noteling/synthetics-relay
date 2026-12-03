@@ -1,5 +1,6 @@
 """R1 server core: send / inbox / ack / status, routes, caps, idempotency, expiry (P0-r3.1 §1-§2, §5 R1)."""
 import json
+import os
 import unittest
 
 from relay.app import make_app
@@ -129,8 +130,10 @@ class InboxAckStatusTest(RelayCase):
         store = self.open_store(self.t["tenant"])
         row = store.conn.execute("SELECT body FROM envelopes WHERE id = ?", (msg_id(1),)).fetchone()
         self.assertIsNone(row[0])
-        with open(store.path, "rb") as fh:
-            self.assertNotIn(b"secret-body", fh.read().replace(b"\x00", b""))
+        for path in (store.path, store.path + "-wal"):
+            if os.path.exists(path):
+                with open(path, "rb") as fh:
+                    self.assertNotIn(b"secret-body", fh.read(), path)
 
     def test_ack_duplicate_is_acked_too(self):
         self.send_ok(self.t[A1], [env(1, A1, A2)])
