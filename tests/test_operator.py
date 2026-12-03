@@ -250,6 +250,13 @@ class OperatorCliTest(unittest.TestCase):
             with self.assertRaises(SystemExit, msg=url):
                 cli.serve_check(url, False)
 
+    def test_serve_check_refuses_an_unparsable_url_with_the_message(self):
+        """Vesper n4 (PR #4): urlsplit's ValueError must become the SystemExit message, not a traceback."""
+        for url in ("https://[::1", "https://[::1/x"):
+            with self.assertRaises(SystemExit, msg=url) as caught:
+                cli.serve_check(url, False)
+            self.assertIn("--public-url", str(caught.exception))
+
     def test_serve_takes_https_url_from_env_without_flag(self):
         """Vesper L1 (PR #3): the Dockerfile CMD passes no --public-url, so RELAY_PUBLIC_URL=https://... alone must
         get past the check (to make_app)."""
