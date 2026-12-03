@@ -24,3 +24,45 @@ Two separate applications, shared deploy/auth/tenant setup:
 
 ## Order
 After telemetry v1 (S1-S3 + #177). Earlier only if a real second computer is coming.
+
+## R1: server core (this code)
+
+Design: P0-r3.1 (sha256 `f0f5af648613a6f39ba39f1e4aad33f90485bddfe96ab788680d858fe19b01de`), accepted by Codex.
+Stdlib only (Python 3.12+); `waitress` is used by `serve` when installed. No client, no deploy yet (later slices).
+
+Run the suite: `./scripts/test.sh` (add `TELEMETRY_SRC=<telemetry checkout at the commit in relay/TELEMETRY_PIN>`
+to run the source-parity half).
+
+### Routes (all need a `relay` bearer token; tenant and employee come only from the token)
+| route | does |
+|---|---|
+| `POST /v1/send` | NDJSON, at most 50 envelopes and 512 KiB. Per line `accepted`, `duplicate` or `rejected` with `error` and `retry` |
+| `GET /v1/inbox?limit=50[&page=<cursor>]` | every unacked envelope to the token's employee, oldest first. Fetching is never an ack; `page` only continues one listing |
+| `POST /v1/ack` | per line `{id, result: accepted\|duplicate\|rejected, event_id?, error?, late_reply?}`; only the recipient can ack. The body is deleted |
+| `GET /v1/status?ids=a,b` | for ids the token's employee sent: `stored\|fetched\|acked\|rejected\|expired\|unknown`, the recipient `event_id` once acked, `correlated` for answers |
+
+Envelope (closed schema): `{v: 1, id: message-<32hex>, from, to, kind: message|question|hop, sent_at, body, thread?,
+in_reply_to?, question_id? (questions only), answers?, recipient_work_id?, project?, level?, hop? (hop only)}`.
+Rejections: `from_mismatch` (from ≠ token's employee), `bad_address` (to is not an employee ID; humans are never
+relayed), `not_routed` (no route; routes fail closed), `id_conflict` (same id, other payload; counted),
+`body_too_large` (> 64 KiB), `mailbox_full` (retry), and schema errors.
+
+Question correlation is held by the server: a question's `question_id` is recorded at `send`. A reply's `answers`
+(or an `in_reply_to` naming the question envelope) is only a hint; the server sets the recorded `question_id` when
+the reply comes from the question's recipient, goes to its asker over a route, and the question is still open.
+Otherwise the hint is stripped and the reply is a plain message. A question closes when the asker acks a
+correlated answer (or rejects it as a late reply).
+
+Retention: unacked mail expires after 7 days (body deleted). Metadata and payload hash are kept 30 days after
+ack, reject or expiry, then purged. Bodies are deleted with `secure_delete` and a WAL checkpoint.
+
+### Operator CLI
+```
+python -m relay --data DIR tenant add NAME | tenant list | tenant disable T
+python -m relay --data DIR token issue T relay EMPLOYEE_ID --host LABEL   # printed once
+python -m relay --data DIR token list T | token revoke                   # revoke reads the token from stdin
+python -m relay --data DIR route add T FROM TO [--both] | route remove T FROM TO | route list T
+python -m relay --data DIR sweep
+python -m relay --data DIR serve --public-url https://... [--host H --port P]   # refuses non-https unless --insecure-dev
+```
+Tenancy is vendored from synthetics-telemetry (`relay/tenancy.py`, pin and differences in `relay/TELEMETRY_PIN`).

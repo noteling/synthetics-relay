@@ -1,0 +1,22 @@
+# Tenancy vendored from noteling/synthetics-telemetry (Codex ruling Q2). Read by tests/test_parity.py.
+# Run the source half with: TELEMETRY_SRC=/path/to/telemetry-checkout-at-this-commit ./scripts/test.sh
+commit fb24b897e8573ea0b3ef5158916ad11e7b218584
+file telemetry/store.py 254693bb8f5565f46de20ce771c0d89abf320d2611c30ed808e82e5463dfdcdf
+file telemetry/auth.py bc6bcb176a0a06dad675461953db764218d7daff3afe09e6e395298ef98231f6
+# Copied unchanged (after the substitutions below):
+same token_sha
+same _connect
+same Control.close
+same Control.disable_tenant
+same Control.revoke_token
+same Control.touch
+same Control.lookup
+same TenantScope.close
+same bearer_token
+# Documented differences, applied to the original before comparing:
+subst k.source_label FROM tokens => k.source_label, k.host FROM tokens
+subst {token_id, tenant_id, kind, label} => {token_id, tenant_id, kind, label, host}
+subst "label": row[3]} => "label": row[3], "host": row[4]}
+# Changed on purpose, not compared (see relay/tenancy.py docstring):
+#   Control.__init__/add_tenant (relay tenant file), Control.issue_token (kind relay, rly_ prefix, employee label,
+#   host column), CONTROL_SCHEMA (tokens.host; no viewers/sessions), scope_for (bearer only, no viewer/cookie path).

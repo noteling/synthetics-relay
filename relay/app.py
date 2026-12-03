@@ -1,0 +1,185 @@
+"""WSGI app. Plain callable: tests call it in-process; `serve` runs it under waitress behind a TLS proxy.
+
+Every route needs a `relay` bearer token. The tenant and the employee come only from that token
+(tenancy.scope_for); no handler reads a tenant or sender from the URL, query or body.
+"""
+from __future__ import annotations
+
+import json
+import re
+import threading
+from collections import namedtuple
+from datetime import datetime, timezone
+from urllib.parse import parse_qs
+
+from . import tenancy
+from .store import MAILBOX_CAP, MESSAGE_RE, Control
+
+MAX_ENVELOPES = 50
+MAX_BYTES = 512 * 1024
+MAX_ACKS = 200
+MAX_IDS = 50
+PAGE_RE = re.compile(r"^p[0-9]{1,18}$")
+
+Route = namedtuple("Route", "method path handler auth")
+
+
+class HTTPError(Exception):
+    def __init__(self, status, message, headers=None):
+        Exception.__init__(self, message)
+        self.status = status
+        self.headers = headers or []
+
+
+STATUS = {200: "200 OK", 400: "400 Bad Request", 401: "401 Unauthorized", 403: "403 Forbidden",
+          404: "404 Not Found", 405: "405 Method Not Allowed", 411: "411 Length Required",
+          413: "413 Payload Too Large", 415: "415 Unsupported Media Type", 429: "429 Too Many Requests",
+          500: "500 Internal Server Error"}
+
+
+def _length(environ, limit, what="body"):
+    """The declared length, checked before anything is read; a negative length never reads."""
+    try:
+        length = int(environ.get("CONTENT_LENGTH") or "")
+    except ValueError:
+        raise HTTPError(411, "content length required")
+    if length < 0:
+        raise HTTPError(400, "content length must not be negative")
+    if length > limit:
+        raise HTTPError(413, "%s larger than %d bytes" % (what, limit))
+    return length
+
+
+def _ndjson(environ, max_lines):
+    length = _length(environ, MAX_BYTES, "batch")
+    ctype = (environ.get("CONTENT_TYPE") or "application/x-ndjson").split(";")[0].strip()
+    if ctype not in ("application/x-ndjson", "application/json"):
+        raise HTTPError(415, "use application/x-ndjson")
+    try:
+        text = environ["wsgi.input"].read(length).decode("utf-8")
+    except UnicodeDecodeError:
+        raise HTTPError(400, "body is not UTF-8")
+    lines = [line.rstrip("\r") for line in text.split("\n") if line.strip()]
+    if len(lines) > max_lines:
+        raise HTTPError(413, "batch has more than %d lines" % max_lines)
+    return lines
+
+
+def _query(environ):
+    return {k: v[-1] for k, v in parse_qs(environ.get("QUERY_STRING", ""), keep_blank_values=True).items()}
+
+
+def _send(app, scope, environ):
+    lines = _ndjson(environ, MAX_ENVELOPES)
+    return scope.store.send(lines, scope.token["label"], app.clock(), app.mailbox_cap)
+
+
+def _inbox(app, scope, environ):
+    q = _query(environ)
+    try:
+        limit = int(q.get("limit", "50"))
+    except ValueError:
+        raise HTTPError(400, "limit must be 1-50")
+    if not 1 <= limit <= 50:
+        raise HTTPError(400, "limit must be 1-50")
+    after = 0
+    if "page" in q:
+        if not PAGE_RE.match(q["page"]):
+            raise HTTPError(400, "bad page cursor")
+        after = int(q["page"][1:])
+    return scope.store.inbox(scope.token["label"], limit, after, app.clock())
+
+
+def _ack(app, scope, environ):
+    items = []
+    for line in _ndjson(environ, MAX_ACKS):
+        try:
+            items.append(json.loads(line))
+        except ValueError:
+            items.append(None)
+    return scope.store.ack(items, scope.token["label"], app.clock())
+
+
+def _status(app, scope, environ):
+    ids = [i for i in _query(environ).get("ids", "").split(",") if i]
+    if not ids or len(ids) > MAX_IDS or not all(MESSAGE_RE.match(i) for i in ids):
+        raise HTTPError(400, "ids: 1-%d message ids, comma separated" % MAX_IDS)
+    return scope.store.status(ids, scope.token["label"])
+
+
+ROUTES = [
+    Route("POST", "/v1/send", _send, "relay"),
+    Route("GET", "/v1/inbox", _inbox, "relay"),
+    Route("POST", "/v1/ack", _ack, "relay"),
+    Route("GET", "/v1/status", _status, "relay"),
+]
+
+
+class RateLimiter(object):
+    """Token bucket per key, on the app clock (as telemetry)."""
+
+    def __init__(self, rate, burst):
+        self.rate, self.burst = float(rate), float(burst)
+        self.buckets = {}
+        self.lock = threading.Lock()
+
+    def take(self, key, now):
+        with self.lock:
+            level, last = self.buckets.get(key, (self.burst, now))
+            level = min(self.burst, level + (now - last).total_seconds() * self.rate)
+            if level < 1.0:
+                self.buckets[key] = (level, now)
+                return max(1, int((1.0 - level) / self.rate + 0.999))
+            self.buckets[key] = (level - 1.0, now)
+            return 0
+
+
+class App(object):
+    def __init__(self, data_dir, clock=None, rate_per_s=20.0, burst=20.0, mailbox_cap=MAILBOX_CAP):
+        self.data_dir = data_dir
+        self.control = Control(data_dir)
+        self.clock = clock or (lambda: datetime.now(timezone.utc))
+        self.limiter = RateLimiter(rate_per_s, burst)
+        self.mailbox_cap = mailbox_cap
+
+    def close(self):
+        self.control.close()
+
+    def __call__(self, environ, start_response):
+        status, body, headers = self.handle(environ)
+        data = json.dumps(body).encode("utf-8")
+        headers = [("Content-Type", "application/json")] + headers + [
+            ("Content-Length", str(len(data))), ("Cache-Control", "no-store"), ("X-Content-Type-Options", "nosniff")]
+        start_response(STATUS[status], headers)
+        return [data]
+
+    def handle(self, environ):
+        path = environ.get("PATH_INFO") or "/"
+        method = environ.get("REQUEST_METHOD", "GET")
+        matches = [r for r in ROUTES if r.path == path]
+        if not matches:
+            return 404, {"error": "not found"}, []
+        route = next((r for r in matches if r.method == method), None)
+        if route is None:
+            return 405, {"error": "method not allowed"}, [("Allow", ", ".join(r.method for r in matches))]
+        try:
+            scope = tenancy.scope_for(environ, self.control, self.data_dir, route.auth, self.clock())
+        except tenancy.AuthError as exc:
+            headers = [("WWW-Authenticate", "Bearer")] if exc.status == 401 else []
+            return exc.status, {"error": str(exc)}, headers
+        try:
+            now = self.clock()
+            wait = self.limiter.take(scope.token["token_id"], now)
+            if wait:
+                return 429, {"error": "rate limited"}, [("Retry-After", str(wait))]
+            self.control.touch(scope.token["token_id"], now)
+            scope.store.sweep(now)
+            return 200, route.handler(self, scope, environ), []
+        except HTTPError as exc:
+            return exc.status, {"error": str(exc)}, exc.headers
+        finally:
+            scope.close()
+
+
+def make_app(data_dir, clock=None, rate_per_s=20.0, burst=20.0, mailbox_cap=MAILBOX_CAP):
+    return App(data_dir, clock=clock, rate_per_s=rate_per_s, burst=burst, mailbox_cap=mailbox_cap)

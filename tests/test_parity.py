@@ -1,0 +1,121 @@
+"""Q2 parity with synthetics-telemetry's tenancy (vendored, not shared). relay/tenancy.py is a copy of telemetry's
+Control tenant/token code and auth bearer path at the commit in relay/TELEMETRY_PIN, with the differences listed
+there. The behavioural half always runs. The source half runs when TELEMETRY_SRC points at a telemetry checkout:
+it checks the checkout is at the pinned commit's file hashes and that each vendored function matches its original
+after the documented substitutions."""
+import hashlib
+import inspect
+import os
+import re
+import unittest
+
+from relay import tenancy
+from relay.store import Control
+
+from tests.helpers import A1, RelayCase
+
+PIN = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "relay", "TELEMETRY_PIN")
+
+
+def read_pin():
+    pin = {"files": {}, "same": [], "subst": []}
+    with open(PIN, encoding="utf-8") as fh:
+        for line in fh:
+            line = line.strip()
+            if not line or line.startswith("#"):
+                continue
+            key, _, value = line.partition(" ")
+            if key == "commit":
+                pin["commit"] = value
+            elif key == "file":
+                path, sha = value.split()
+                pin["files"][path] = sha
+            elif key == "same":
+                pin["same"].append(value)
+            elif key == "subst":
+                old, new = value.split(" => ")
+                pin["subst"].append((old, new))
+    return pin
+
+
+class PinTest(unittest.TestCase):
+    def test_pin_names_commit_files_and_functions(self):
+        pin = read_pin()
+        self.assertRegex(pin["commit"], r"^[0-9a-f]{40}$")
+        self.assertEqual(sorted(pin["files"]), ["telemetry/auth.py", "telemetry/store.py"])
+        self.assertIn("Control.disable_tenant", pin["same"])
+        self.assertIn("Control.revoke_token", pin["same"])
+
+
+class BehaviourParityTest(RelayCase):
+    """The tenancy rules telemetry's tests pin, asserted here for the relay's copy."""
+
+    def test_tenant_ids_and_files(self):
+        tid = self.control.add_tenant("Alpha")
+        self.assertRegex(tid, r"^t_[0-9a-f]{16}$")
+        self.assertTrue(os.path.exists(os.path.join(self.data_dir, "tenants", tid + ".sqlite3")))
+        self.assertEqual(tenancy.TENANT_ID_RE.pattern, r"^t_[0-9a-f]{16}$")
+
+    def test_token_hash_only_revoke_and_disable(self):
+        tid = self.control.add_tenant("Alpha")
+        token = self.control.issue_token(tid, "relay", A1, host="h1")
+        row = self.control.conn.execute("SELECT sha256 FROM tokens").fetchone()
+        self.assertEqual(row[0], hashlib.sha256(token.encode()).hexdigest())
+        info = self.control.lookup(token)
+        self.assertEqual((info["tenant_id"], info["kind"], info["label"], info["host"]), (tid, "relay", A1, "h1"))
+        self.control.disable_tenant(tid)
+        self.assertIsNone(self.control.lookup(token))
+
+    def test_tenant_comes_only_from_the_token(self):
+        src = inspect.getsource(tenancy.scope_for)
+        self.assertNotIn("QUERY_STRING", src)
+        self.assertNotIn("wsgi.input", src)
+        self.assertNotIn("PATH_INFO", src)
+
+
+@unittest.skipUnless(os.environ.get("TELEMETRY_SRC"), "set TELEMETRY_SRC to a telemetry checkout at the pin")
+class SourceParityTest(unittest.TestCase):
+    def setUp(self):
+        self.pin = read_pin()
+        self.root = os.environ["TELEMETRY_SRC"]
+
+    def original(self, path):
+        with open(os.path.join(self.root, path), "rb") as fh:
+            return fh.read()
+
+    def test_files_match_the_pinned_hashes(self):
+        for path, sha in self.pin["files"].items():
+            self.assertEqual(hashlib.sha256(self.original(path)).hexdigest(), sha, path)
+
+    def test_vendored_functions_match_after_substitutions(self):
+        text = self.original("telemetry/store.py").decode("utf-8") + "\n" + \
+            self.original("telemetry/auth.py").decode("utf-8")
+        for name in self.pin["same"]:
+            scope = text
+            if "." in name:
+                scope = extract(text, name.split(".")[0], "class")
+            orig = extract(scope, name.split(".")[-1])
+            obj = tenancy
+            for part in name.split("."):
+                obj = getattr(obj, part)
+            ours = inspect.getsource(obj)
+            for old, new in self.pin["subst"]:
+                orig = orig.replace(old, new)
+            self.assertEqual(normal(ours), normal(orig), name)
+
+
+def extract(text, func, keyword="def"):
+    match = re.search(r"^( *)%s %s\b.*?(?=^\1(?:def |class |@)|^\S|\Z)" % (keyword, re.escape(func)), text,
+                      re.S | re.M)
+    assert match, func
+    return match.group(0)
+
+
+def normal(src):
+    lines = [l for l in src.splitlines() if l.strip() and not l.strip().startswith("#")]
+    indent = min(len(l) - len(l.lstrip()) for l in lines)
+    return "\n".join(l[indent:].rstrip() for l in lines)
+
+
+if __name__ == "__main__":
+    unittest.main()
