@@ -3,14 +3,20 @@
 commit fb24b897e8573ea0b3ef5158916ad11e7b218584
 file telemetry/store.py 254693bb8f5565f46de20ce771c0d89abf320d2611c30ed808e82e5463dfdcdf
 file telemetry/auth.py bc6bcb176a0a06dad675461953db764218d7daff3afe09e6e395298ef98231f6
+file telemetry/contract.py f519c62c7ae47fef0b1bd36611672c94ce12c6551ca35d3818508689c0d37849
 # Copied unchanged (after the substitutions below):
+same format_ts
+same parse_ts
+same _now
 same token_sha
 same _connect
 same Control.close
+same Control.tenants
 same Control.disable_tenant
 same Control.revoke_token
 same Control.touch
 same Control.lookup
+same TenantScope.__init__
 same TenantScope.close
 same bearer_token
 # Documented differences, applied to the original before comparing:
@@ -19,4 +25,12 @@ subst {token_id, tenant_id, kind, label} => {token_id, tenant_id, kind, label, h
 subst "label": row[3]} => "label": row[3], "host": row[4]}
 # Changed on purpose, not compared (see relay/tenancy.py docstring):
 #   Control.__init__/add_tenant (relay tenant file), Control.issue_token (kind relay, rly_ prefix, employee label,
-#   host column), CONTROL_SCHEMA (tokens.host; no viewers/sessions), scope_for (bearer only, no viewer/cookie path).
+#   host column), CONTROL_SCHEMA (tokens.host; no viewers/sessions), scope_for (bearer only, no viewer/cookie path),
+#   Control.tokens (relay only: lists a tenant's tokens with host for the operator CLI).
+changed scope_for
+changed Control.__init__
+changed Control.add_tenant
+changed Control.issue_token
+changed Control.tokens
+# In telemetry but not vendored (R1 disables tenants; it never deletes them):
+absent Control.delete_tenant

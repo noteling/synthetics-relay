@@ -1,6 +1,7 @@
 """R1 server core: send / inbox / ack / status, routes, caps, idempotency, expiry (P0-r3.1 §1-§2, §5 R1)."""
 import json
 import os
+import stat
 import unittest
 
 from relay.app import make_app
@@ -162,6 +163,34 @@ class InboxAckStatusTest(RelayCase):
                 self.assertNotIn(b"gone-body-", data, path)
         with open(store.path, "rb") as fh:
             self.assertIn(b"keep-1-", fh.read())
+
+    def test_acked_body_is_zeroed_in_its_overflow_pages(self):
+        """A body larger than a page spills into overflow pages; freeing them must not leave its bytes behind.
+        The canary sits mid-body so it lands in an overflow page, and the file is checkpointed before the ack so
+        the body is in the main file, not only the WAL (Vesper's M27 probe, test_d)."""
+        self.send_ok(self.t[A1], [env(1, A1, A2, body="z" * 9000 + "MID-CANARY" + "z" * 9000)])
+        store = self.open_store(self.t["tenant"])
+        store.conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+        with open(store.path, "rb") as fh:
+            self.assertIn(b"MID-CANARY", fh.read())
+        store.close()
+        self.ack(self.t[A2], [{"id": msg_id(1), "result": "accepted", "event_id": "event-o"}])
+        store = self.open_store(self.t["tenant"])
+        store.conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+        for path in (store.path, store.path + "-wal"):
+            if os.path.exists(path):
+                with open(path, "rb") as fh:
+                    self.assertNotIn(b"MID-CANARY", fh.read(), path)
+
+    def test_tenant_file_is_owner_only_whatever_the_umask(self):
+        """The chmod, not the caller's umask, makes the tenant file 0o600; umask 0 would otherwise give 0o644."""
+        old = os.umask(0)
+        try:
+            tid = self.control.add_tenant("Umask")
+        finally:
+            os.umask(old)
+        path = os.path.join(self.data_dir, "tenants", tid + ".sqlite3")
+        self.assertEqual(stat.S_IMODE(os.stat(path).st_mode), 0o600)
 
     def test_expired_body_leaves_the_wal_too(self):
         held = self.open_store(self.t["tenant"])
