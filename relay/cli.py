@@ -124,7 +124,10 @@ def serve_check(public_url, insecure_dev):
     unless --insecure-dev."""
     if insecure_dev:
         return
-    host = urlsplit(public_url).hostname if public_url and public_url.startswith("https://") else None
+    try:
+        host = urlsplit(public_url).hostname if public_url and public_url.startswith("https://") else None
+    except ValueError:
+        host = None
     if not host:
         raise SystemExit("serve: --public-url must be an https:// URL (TLS terminated in front of this server); "
                          "use --insecure-dev only for local development")

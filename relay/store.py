@@ -177,6 +177,32 @@ class TenantStore(object):
         if create:
             self.conn.executescript(TENANT_SCHEMA)
             os.chmod(self.path, 0o600)
+        self._upgrade()
+
+    def _upgrade(self):
+        """Vesper M1 (PR #4): files from #1-#3 lack envelopes.answers_envelope. Add it, and backfill it for correlated
+        replies still waiting (stored/fetched): the open question envelope with the reply's recorded question_id
+        whose asker is the reply's recipient and whose recipient is its sender, oldest first. Before #4 an ack closed
+        every open question with that (question_id, asker); after the upgrade it closes the backfilled one only (N1).
+        Checked again under BEGIN IMMEDIATE so two processes opening the file at once add the column once."""
+        if self._has_answers_envelope():
+            return
+        self._tx()
+        try:
+            if not self._has_answers_envelope():
+                self.conn.execute("ALTER TABLE envelopes ADD COLUMN answers_envelope TEXT")
+                self.conn.execute(
+                    "UPDATE envelopes SET answers_envelope = (SELECT q.envelope_id FROM questions q "
+                    "WHERE q.question_id = envelopes.answers AND q.asker = envelopes.recipient "
+                    "AND q.recipient = envelopes.sender AND q.state = 'open' ORDER BY q.created_at, q.envelope_id "
+                    "LIMIT 1) WHERE correlated = 1 AND answers IS NOT NULL AND state IN ('stored', 'fetched')")
+            self._commit()
+        except BaseException:
+            self._rollback()
+            raise
+
+    def _has_answers_envelope(self):
+        return any(r[1] == "answers_envelope" for r in self.conn.execute("PRAGMA table_info(envelopes)"))
 
     def close(self):
         self.conn.close()
