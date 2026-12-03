@@ -57,3 +57,5 @@ All take `--data DIR` first (in the container: `docker exec <c> python -m relay 
 ## Deleting a tenant
 Disable it first (`tenant disable ID`) so its hosts stop, export its metadata if needed, then
 `tenant delete ID --confirm ID`. The tenant file and its `-wal`/`-shm` files are removed and its tokens deleted.
+The files are unlinked, not overwritten: `secure_delete` covers row deletes only, so unacked bodies still in the
+file stay on disk until the filesystem reuses those blocks. Use encrypted storage for the data volume if that matters.
