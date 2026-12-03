@@ -59,10 +59,12 @@ ack, reject or expiry, then purged. Bodies are deleted with `secure_delete` and 
 ### Operator CLI
 ```
 python -m relay --data DIR tenant add NAME | tenant list | tenant disable T
+python -m relay --data DIR tenant export-metadata T FILE | tenant delete T --confirm T   # export has no bodies
 python -m relay --data DIR token issue T relay EMPLOYEE_ID --host LABEL   # printed once
 python -m relay --data DIR token list T | token revoke                   # revoke reads the token from stdin
 python -m relay --data DIR route add T FROM TO [--both] | route remove T FROM TO | route list T
 python -m relay --data DIR sweep
 python -m relay --data DIR serve --public-url https://... [--host H --port P]   # refuses non-https unless --insecure-dev
 ```
+Deploy (container), every command, token handling, expiry and tenant deletion: `docs/operating.md` (R2).
 Tenancy is vendored from synthetics-telemetry (`relay/tenancy.py`, pin and differences in `relay/TELEMETRY_PIN`).

@@ -229,7 +229,7 @@ class ContainerAndDocsTest(unittest.TestCase):
         leaves = {" ".join(path) for path, _p in subcommands(cli.parser())}
         for name in leaves:
             self.assertIn("`%s" % name, doc, name)
-        named = set(re.findall(r"^\| `([a-z-]+(?: [a-z-]+)?)", doc, re.M))
+        named = set(re.findall(r"^\| `([a-z][a-z-]*(?: [a-z][a-z-]*)?)", doc, re.M))
         self.assertTrue(named)
         self.assertEqual(sorted(named - leaves), [])
 

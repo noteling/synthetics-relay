@@ -32,5 +32,5 @@ changed Control.__init__
 changed Control.add_tenant
 changed Control.issue_token
 changed Control.tokens
-# In telemetry but not vendored (R1 disables tenants; it never deletes them):
-absent Control.delete_tenant
+#   Control.delete_tenant (R2): telemetry's, minus the viewers/sessions deletes.
+changed Control.delete_tenant
