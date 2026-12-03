@@ -18,7 +18,7 @@ PIN = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), 
 
 
 def read_pin():
-    pin = {"files": {}, "same": [], "subst": []}
+    pin = {"files": {}, "same": [], "subst": [], "absent": [], "changed": []}
     with open(PIN, encoding="utf-8") as fh:
         for line in fh:
             line = line.strip()
@@ -32,6 +32,10 @@ def read_pin():
                 pin["files"][path] = sha
             elif key == "same":
                 pin["same"].append(value)
+            elif key == "changed":
+                pin["changed"].append(value)
+            elif key == "absent":
+                pin["absent"].append(value)
             elif key == "subst":
                 old, new = value.split(" => ")
                 pin["subst"].append((old, new))
@@ -42,9 +46,29 @@ class PinTest(unittest.TestCase):
     def test_pin_names_commit_files_and_functions(self):
         pin = read_pin()
         self.assertRegex(pin["commit"], r"^[0-9a-f]{40}$")
-        self.assertEqual(sorted(pin["files"]), ["telemetry/auth.py", "telemetry/store.py"])
+        self.assertEqual(sorted(pin["files"]), ["telemetry/auth.py", "telemetry/contract.py", "telemetry/store.py"])
         self.assertIn("Control.disable_tenant", pin["same"])
         self.assertIn("Control.revoke_token", pin["same"])
+        self.assertIn("format_ts", pin["same"])
+        self.assertIn("parse_ts", pin["same"])
+
+    def test_tenancy_helpers_are_all_pinned(self):
+        """Every function and method in relay/tenancy.py is either compared (`same`) or named as `changed`."""
+        pin = read_pin()
+        names = {n for n, obj in vars(tenancy).items()
+                 if inspect.isfunction(obj) and obj.__module__ == tenancy.__name__}
+        names |= {"Control." + n for n, obj in vars(tenancy.Control).items() if inspect.isfunction(obj)}
+        names |= {"TenantScope." + n for n, obj in vars(tenancy.TenantScope).items() if inspect.isfunction(obj)}
+        self.assertEqual(sorted(names - set(pin["same"]) - set(pin["changed"])), [])
+
+    def test_absent_telemetry_functions_are_absent_here(self):
+        pin = read_pin()
+        self.assertIn("Control.delete_tenant", pin["absent"])
+        for name in pin["absent"]:
+            obj = tenancy
+            for part in name.split("."):
+                obj = getattr(obj, part, None)
+            self.assertIsNone(obj, name)
 
 
 class BehaviourParityTest(RelayCase):
@@ -88,8 +112,7 @@ class SourceParityTest(unittest.TestCase):
             self.assertEqual(hashlib.sha256(self.original(path)).hexdigest(), sha, path)
 
     def test_vendored_functions_match_after_substitutions(self):
-        text = self.original("telemetry/store.py").decode("utf-8") + "\n" + \
-            self.original("telemetry/auth.py").decode("utf-8")
+        text = "\n".join(self.original(path).decode("utf-8") for path in sorted(self.pin["files"]))
         for name in self.pin["same"]:
             scope = text
             if "." in name:
@@ -102,6 +125,15 @@ class SourceParityTest(unittest.TestCase):
             for old, new in self.pin["subst"]:
                 orig = orig.replace(old, new)
             self.assertEqual(normal(ours), normal(orig), name)
+
+    def test_absent_functions_exist_in_telemetry(self):
+        """An `absent` line names something telemetry really has; otherwise the line documents nothing."""
+        text = self.original("telemetry/store.py").decode("utf-8")
+        for name in self.pin["absent"]:
+            scope = text
+            if "." in name:
+                scope = extract(text, name.split(".")[0], "class")
+            extract(scope, name.split(".")[-1])
 
 
 def extract(text, func, keyword="def"):

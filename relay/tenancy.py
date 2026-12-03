@@ -1,7 +1,7 @@
 """Tenancy vendored from synthetics-telemetry (Codex ruling Q2: same code, separate deployments and control files).
 
-Copied from telemetry/store.py (Control: tenants and tokens) and telemetry/auth.py (bearer path) at the commit in
-TELEMETRY_PIN. Differences, all listed in TELEMETRY_PIN and checked by tests/test_parity.py:
+Copied from telemetry/store.py (Control: tenants and tokens), telemetry/auth.py (bearer path) and
+telemetry/contract.py (format_ts/parse_ts) at the commit in TELEMETRY_PIN. Differences, all listed in TELEMETRY_PIN and checked by tests/test_parity.py:
 - one token kind, `relay`, issued per (employee, host): the label is the employee ID and a `host` column names the
   computer, so one host's token can be revoked alone;
 - no viewers, sessions or cookies (the relay has no HTML; visibility belongs to telemetry);
