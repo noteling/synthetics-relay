@@ -82,6 +82,35 @@ class CorrelationTest(RelayCase):
         self.send_ok(self.t[A2], [env(10, A2, A1, answers=msg_id(1))])
         self.assertNotIn("answers", self.reply_seen_by_asker(10))
 
+    def test_answer_closes_only_the_question_envelope_it_answers(self):
+        """N1: two question envelopes from one asker reuse question_id q_id(1). Answering the first must not close the
+        second: the server closes by question envelope, not by (question_id, asker)."""
+        self.send_ok(self.t[A1], [env(11, A1, A2, kind="question", question_id=q_id(1), body="and this?")])
+        self.send_ok(self.t[A2], [env(2, A2, A1, answers=msg_id(1))])
+        self.ack(self.t[A1], [{"id": msg_id(2), "result": "accepted", "event_id": "event-ans"}])
+        self.send_ok(self.t[A2], [env(12, A2, A1, answers=msg_id(11), body="second")])
+        self.assertEqual(self.reply_seen_by_asker(12)["answers"], q_id(1))
+        self.assertIs(self.status(self.t[A2], [msg_id(12)])["statuses"][0]["correlated"], True)
+
+    def test_late_reply_closes_only_its_question_envelope(self):
+        """N1, reject path: a late_reply reject closes the envelope it answered, not a sibling with the same id."""
+        self.send_ok(self.t[A1], [env(11, A1, A2, kind="question", question_id=q_id(1), body="and this?")])
+        self.send_ok(self.t[A2], [env(2, A2, A1, answers=msg_id(1))])
+        self.ack(self.t[A1], [{"id": msg_id(2), "result": "rejected", "error": "invalid_state", "late_reply": True}])
+        self.send_ok(self.t[A2], [env(12, A2, A1, answers=msg_id(11))])
+        self.assertEqual(self.reply_seen_by_asker(12)["answers"], q_id(1))
+        self.send_ok(self.t[A2], [env(13, A2, A1, answers=msg_id(1))])
+        self.assertNotIn("answers", self.reply_seen_by_asker(13))
+
+    def test_answers_hint_wins_over_in_reply_to(self):
+        """N3 (documented, not changed): when `answers` is present it is the only hint tried. An unknown `answers`
+        with a real question in in_reply_to is stripped; in_reply_to is used only when `answers` is absent."""
+        self.send_ok(self.t[A2], [env(14, A2, A1, answers=msg_id(999), in_reply_to=msg_id(1))])
+        self.assertNotIn("answers", self.reply_seen_by_asker(14))
+        self.assertIs(self.status(self.t[A2], [msg_id(14)])["statuses"][0]["correlated"], False)
+        self.send_ok(self.t[A2], [env(15, A2, A1, in_reply_to=msg_id(1))])
+        self.assertEqual(self.reply_seen_by_asker(15)["answers"], q_id(1))
+
 
 if __name__ == "__main__":
     unittest.main()

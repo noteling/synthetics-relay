@@ -18,7 +18,7 @@ PIN = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), 
 
 
 def read_pin():
-    pin = {"files": {}, "same": [], "subst": [], "absent": [], "changed": []}
+    pin = {"files": {}, "same": [], "subst": [], "absent": [], "changed": [], "added": []}
     with open(PIN, encoding="utf-8") as fh:
         for line in fh:
             line = line.strip()
@@ -36,6 +36,8 @@ def read_pin():
                 pin["changed"].append(value)
             elif key == "absent":
                 pin["absent"].append(value)
+            elif key == "added":
+                pin["added"].append(value)
             elif key == "subst":
                 old, new = value.split(" => ")
                 pin["subst"].append((old, new))
@@ -53,13 +55,20 @@ class PinTest(unittest.TestCase):
         self.assertIn("parse_ts", pin["same"])
 
     def test_tenancy_helpers_are_all_pinned(self):
-        """Every function and method in relay/tenancy.py is either compared (`same`) or named as `changed`."""
+        """Every function and method in relay/tenancy.py is compared (`same`), named as `changed`, or `added`."""
         pin = read_pin()
         names = {n for n, obj in vars(tenancy).items()
                  if inspect.isfunction(obj) and obj.__module__ == tenancy.__name__}
         names |= {"Control." + n for n, obj in vars(tenancy.Control).items() if inspect.isfunction(obj)}
         names |= {"TenantScope." + n for n, obj in vars(tenancy.TenantScope).items() if inspect.isfunction(obj)}
-        self.assertEqual(sorted(names - set(pin["same"]) - set(pin["changed"])), [])
+        self.assertEqual(sorted(names - set(pin["same"]) - set(pin["changed"]) - set(pin["added"])), [])
+
+    def test_relay_only_tokens_listing_is_added_not_changed(self):
+        """Control.tokens has no telemetry original (the operator CLI's listing), so it is `added`, not `changed`."""
+        pin = read_pin()
+        self.assertIn("Control.tokens", pin["added"])
+        self.assertNotIn("Control.tokens", pin["changed"])
+        self.assertEqual(set(pin["added"]) & (set(pin["same"]) | set(pin["changed"]) | set(pin["absent"])), set())
 
     def test_delete_tenant_is_vendored_as_changed(self):
         """R2 vendors telemetry's delete_tenant without its viewer/session deletes, so it is `changed`, not absent."""
@@ -130,6 +139,27 @@ class SourceParityTest(unittest.TestCase):
             for old, new in self.pin["subst"]:
                 orig = orig.replace(old, new)
             self.assertEqual(normal(ours), normal(orig), name)
+
+    def find(self, name):
+        """The def of `name` (Class.method or function) in any pinned file, or None."""
+        for path in sorted(self.pin["files"]):
+            scope = self.original(path).decode("utf-8")
+            if "." in name:
+                scope = re.search(r"^class %s\b.*?(?=^\S|\Z)" % re.escape(name.split(".")[0]), scope, re.S | re.M)
+                if scope is None:
+                    continue
+                scope = scope.group(0)
+            if re.search(r"^ *def %s\b" % re.escape(name.split(".")[-1]), scope, re.M):
+                return path
+        return None
+
+    def test_changed_functions_exist_in_telemetry(self):
+        """A `changed` line names something telemetry really has (Vesper's PR #2 nit), like `absent` lines do."""
+        self.assertEqual([n for n in self.pin["changed"] if self.find(n) is None], [])
+
+    def test_added_functions_do_not_exist_in_telemetry(self):
+        """An `added` line names something only the relay has."""
+        self.assertEqual([n for n in self.pin["added"] if self.find(n) is not None], [])
 
     def test_absent_functions_exist_in_telemetry(self):
         """An `absent` line names something telemetry really has; otherwise the line documents nothing."""
