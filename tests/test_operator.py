@@ -92,6 +92,40 @@ class OperatorCliTest(unittest.TestCase):
                       [{k: r[k] for k in ("type", "sender", "recipient")} for r in rows if r["type"] == "route"])
         self.assertEqual(stat.S_IMODE(os.stat(target).st_mode), 0o600)
 
+    def test_export_includes_question_rows(self):
+        """Vesper L2 (PR #3): the open question is exported as a question row, without its free fields."""
+        self._mail()
+        target = os.path.join(self.data, "export.ndjson")
+        out = run(self.data, "tenant", "export-metadata", self.tenant, target)
+        self.assertIn("1 questions", out)
+        rows = [json.loads(line) for line in open(target, encoding="utf-8").read().splitlines()]
+        questions = [r for r in rows if r["type"] == "question"]
+        self.assertEqual(len(questions), 1, rows)
+        self.assertIn("question-%032x" % 9, json.dumps(questions[0]))
+        self.assertNotIn("body-canary", json.dumps(questions[0]))
+
+    def test_export_failure_leaves_no_partial_file(self):
+        """Vesper n3 (PR #3): an export that fails partway removes the file it created."""
+        self._mail()
+        target = os.path.join(self.data, "export.ndjson")
+
+        def broken(store_self):
+            yield {"type": "route", "sender": A1, "recipient": A2, "created_at": "x"}
+            raise RuntimeError("disk gone")
+        with mock.patch.object(TenantStore, "export_metadata", broken):
+            with self.assertRaises(RuntimeError):
+                run(self.data, "tenant", "export-metadata", self.tenant, target)
+        self.assertFalse(os.path.exists(target))
+
+    def test_export_existing_file_is_kept_on_refusal(self):
+        """The cleanup for n3 removes only a file this export created, never one that was already there."""
+        target = os.path.join(self.data, "export.ndjson")
+        with open(target, "w") as fh:
+            fh.write("keep")
+        with self.assertRaises(SystemExit):
+            run(self.data, "tenant", "export-metadata", self.tenant, target)
+        self.assertEqual(open(target).read(), "keep")
+
     def test_export_has_no_body_column(self):
         """The export reads named columns only, and none of them carries text from the body or the free fields."""
         from relay import store as store_mod
@@ -209,6 +243,28 @@ class OperatorCliTest(unittest.TestCase):
     def test_serve_check_accepts_https_and_insecure_dev(self):
         self.assertIsNone(cli.serve_check("https://relay.example", False))
         self.assertIsNone(cli.serve_check(None, True))
+
+    def test_serve_check_refuses_https_without_host(self):
+        """Vesper n1 (PR #3): "https://" with an empty host is not a public URL."""
+        for url in ("https://", "https:///path", "https://:443"):
+            with self.assertRaises(SystemExit, msg=url):
+                cli.serve_check(url, False)
+
+    def test_serve_takes_https_url_from_env_without_flag(self):
+        """Vesper L1 (PR #3): the Dockerfile CMD passes no --public-url, so RELAY_PUBLIC_URL=https://... alone must
+        get past the check (to make_app)."""
+        fresh = os.path.join(self.data, "fresh")
+
+        class Reached(Exception):
+            pass
+
+        def fake_make_app(data):
+            raise Reached(data)
+        with mock.patch.dict(os.environ, {"RELAY_PUBLIC_URL": "https://relay.example"}, clear=False), \
+                mock.patch("relay.app.make_app", fake_make_app):
+            with self.assertRaises(Reached) as caught:
+                cli.main(["--data", fresh, "serve"], out=io.StringIO(), stdin=io.StringIO())
+        self.assertEqual(str(caught.exception), fresh)
 
 
 class ContainerAndDocsTest(unittest.TestCase):
