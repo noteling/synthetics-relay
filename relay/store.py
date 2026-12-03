@@ -22,6 +22,9 @@ ERROR_RE = re.compile(r"^[a-z][a-z0-9_]{0,63}$")
 TS_RE = re.compile(r"^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(\.\d{1,6})?Z$")
 KINDS = ("message", "question", "hop")
 LEVELS = ("background", "normal", "urgent")
+# N2: the one hop notice Synthetics' Store._queue_hop builds (question_id, hop, person, since, via).
+HOPS = ("with-manager", "with-person", "answered-pending-relay")
+HOP_FIELDS = ("question_id", "hop", "person", "since", "via")
 MAX_BODY = 64 * 1024
 MAX_TEXT = 200
 EXPIRE_AFTER = timedelta(days=7)
@@ -42,6 +45,7 @@ CREATE TABLE IF NOT EXISTS routes (
 CREATE TABLE IF NOT EXISTS envelopes (
   seq INTEGER PRIMARY KEY AUTOINCREMENT, id TEXT NOT NULL UNIQUE, sender TEXT NOT NULL, recipient TEXT NOT NULL,
   kind TEXT NOT NULL, payload_sha256 TEXT NOT NULL, meta TEXT NOT NULL, body TEXT, answers TEXT, correlated INTEGER,
+  answers_envelope TEXT,
   state TEXT NOT NULL, created_at TEXT NOT NULL, fetched_at TEXT, done_at TEXT, event_id TEXT, error TEXT,
   late_reply INTEGER NOT NULL DEFAULT 0);
 CREATE INDEX IF NOT EXISTS envelopes_inbox ON envelopes(recipient, state, seq);
@@ -91,13 +95,33 @@ def validate_envelope(env):
             raise Reject("bad_field")
     if "level" in env and env["level"] not in LEVELS:
         raise Reject("bad_field")
-    if "hop" in env and (env["kind"] != "hop" or not isinstance(env["hop"], dict)):
+    if "hop" in env and env["kind"] != "hop":
         raise Reject("bad_field")
+    if env["kind"] == "hop" and not valid_hop(env.get("hop")):
+        raise Reject("bad_hop")
     if env["kind"] == "question":
         if not isinstance(env.get("question_id"), str) or not QUESTION_RE.match(env["question_id"]):
             raise Reject("bad_question_id")
     elif "question_id" in env:
         raise Reject("bad_field")
+
+
+def valid_hop(hop):
+    """N2: closed shape. question_id and via are question IDs, hop one of HOPS, since a UTC timestamp; person is a
+    short name required for with-person and only for it (null or left out otherwise)."""
+    if not isinstance(hop, dict) or any(k not in HOP_FIELDS for k in hop):
+        return False
+    for key in ("question_id", "via"):
+        if not isinstance(hop.get(key), str) or not QUESTION_RE.match(hop[key]):
+            return False
+    if hop.get("hop") not in HOPS:
+        return False
+    if not isinstance(hop.get("since"), str) or not TS_RE.match(hop["since"]):
+        return False
+    person = hop.get("person")
+    if hop["hop"] == "with-person":
+        return isinstance(person, str) and 0 < len(person) <= MAX_TEXT
+    return person is None
 
 
 class Control(tenancy.Control):
@@ -253,13 +277,13 @@ class TenantStore(object):
                                     "('stored', 'fetched')", (env["to"],)).fetchone()[0]
         if waiting >= mailbox_cap:
             raise Reject("mailbox_full", retry=True)
-        answers, correlated = self._correlate(env)
+        answers, correlated, answers_envelope = self._correlate(env)
         meta = {k: v for k, v in env.items() if k not in ("body", "answers")}
         self.conn.execute(
             "INSERT INTO envelopes (id, sender, recipient, kind, payload_sha256, meta, body, answers, correlated, "
-            "state, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'stored', ?)",
+            "answers_envelope, state, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'stored', ?)",
             (env["id"], label, env["to"], env["kind"], sha, canonical(meta), env["body"], answers, correlated,
-             format_ts(now)))
+             answers_envelope, format_ts(now)))
         if env["kind"] == "question":
             self.conn.execute(
                 "INSERT INTO questions (envelope_id, asker, recipient, question_id, state, created_at) "
@@ -267,29 +291,33 @@ class TenantStore(object):
         return {"id": env["id"], "result": "accepted"}
 
     def _correlate(self, env):
-        """F1: (answers, correlated). The client's `answers` (or a matching in_reply_to) is only a hint naming the
-        question envelope; the server sets its own recorded question_id when (1) from is the question's recipient,
-        (2) to is its asker, (3) a route recipient -> asker exists, (4) the question is open. Else stripped."""
+        """F1: (answers, correlated, question envelope). The client's `answers` (or a matching in_reply_to) is only a
+        hint naming the question envelope; the server sets its own recorded question_id when (1) from is the
+        question's recipient, (2) to is its asker, (3) a route recipient -> asker exists, (4) the question is open.
+        Else stripped. N3: when `answers` is present it is the only hint tried, even if it names no question and
+        in_reply_to does; in_reply_to is used only when `answers` is absent. N1: the envelope is kept so the ack
+        closes that question envelope only."""
         hint = env.get("answers")
         row = None
         if hint is not None:
             row = self.conn.execute("SELECT asker, recipient, question_id, state FROM questions WHERE envelope_id = ?",
                                     (hint,)).fetchone()
         elif env.get("in_reply_to"):
+            hint = env["in_reply_to"]
             row = self.conn.execute("SELECT asker, recipient, question_id, state FROM questions WHERE envelope_id = ?",
-                                    (env["in_reply_to"],)).fetchone()
+                                    (hint,)).fetchone()
             if row is None:
-                return None, None
+                return None, None, None
         else:
-            return None, None
+            return None, None, None
         if row is None or env["kind"] == "question":
-            return None, 0
+            return None, 0, None
         asker, recipient, question_id, state = row
         routed = self.conn.execute("SELECT 1 FROM routes WHERE sender = ? AND recipient = ?",
                                    (recipient, asker)).fetchone()
         if env["from"] == recipient and env["to"] == asker and routed and state == "open":
-            return question_id, 1
-        return None, 0
+            return question_id, 1, hint
+        return None, 0, None
 
     # ---- inbox --------------------------------------------------------------------------------
     def inbox(self, label, limit, after_seq, now):
@@ -326,7 +354,7 @@ class TenantStore(object):
                 if not valid_ack(item):
                     results.append({"id": item_id if isinstance(item_id, str) else None, "result": "invalid"})
                     continue
-                row = self.conn.execute("SELECT state, answers FROM envelopes WHERE id = ? AND recipient = ?",
+                row = self.conn.execute("SELECT state, answers_envelope FROM envelopes WHERE id = ? AND recipient = ?",
                                         (item["id"], label)).fetchone()
                 if row is None or row[0] == "expired":
                     results.append({"id": item["id"], "result": "unknown"})
@@ -344,7 +372,7 @@ class TenantStore(object):
                                       (format_ts(now), item["error"], 1 if item.get("late_reply") else 0, item["id"]))
                     closes = bool(item.get("late_reply"))
                 if closes and row[1] is not None:
-                    self.conn.execute("UPDATE questions SET state = 'answered' WHERE question_id = ? AND asker = ? "
+                    self.conn.execute("UPDATE questions SET state = 'answered' WHERE envelope_id = ? AND asker = ? "
                                       "AND state = 'open'", (row[1], label))
                 forgot = True
                 results.append({"id": item["id"], "result": "ok"})

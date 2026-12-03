@@ -25,12 +25,13 @@ subst {token_id, tenant_id, kind, label} => {token_id, tenant_id, kind, label, h
 subst "label": row[3]} => "label": row[3], "host": row[4]}
 # Changed on purpose, not compared (see relay/tenancy.py docstring):
 #   Control.__init__/add_tenant (relay tenant file), Control.issue_token (kind relay, rly_ prefix, employee label,
-#   host column), CONTROL_SCHEMA (tokens.host; no viewers/sessions), scope_for (bearer only, no viewer/cookie path),
-#   Control.tokens (relay only: lists a tenant's tokens with host for the operator CLI).
+#   host column), CONTROL_SCHEMA (tokens.host; no viewers/sessions), scope_for (bearer only, no viewer/cookie path).
 changed scope_for
 changed Control.__init__
 changed Control.add_tenant
 changed Control.issue_token
-changed Control.tokens
 #   Control.delete_tenant (R2): telemetry's, minus the viewers/sessions deletes.
 changed Control.delete_tenant
+# Relay only, no telemetry original (checked absent there with TELEMETRY_SRC):
+#   Control.tokens (the operator CLI's token listing, with host).
+added Control.tokens
