@@ -91,7 +91,10 @@ class SourceParityTest(unittest.TestCase):
         text = self.original("telemetry/store.py").decode("utf-8") + "\n" + \
             self.original("telemetry/auth.py").decode("utf-8")
         for name in self.pin["same"]:
-            orig = extract(text, name.split(".")[-1])
+            scope = text
+            if "." in name:
+                scope = extract(text, name.split(".")[0], "class")
+            orig = extract(scope, name.split(".")[-1])
             obj = tenancy
             for part in name.split("."):
                 obj = getattr(obj, part)
@@ -101,14 +104,15 @@ class SourceParityTest(unittest.TestCase):
             self.assertEqual(normal(ours), normal(orig), name)
 
 
-def extract(text, func):
-    match = re.search(r"^( *)def %s\(.*?(?=^\1(?:def |class |@)|^\S|\Z)" % re.escape(func), text, re.S | re.M)
+def extract(text, func, keyword="def"):
+    match = re.search(r"^( *)%s %s\b.*?(?=^\1(?:def |class |@)|^\S|\Z)" % (keyword, re.escape(func)), text,
+                      re.S | re.M)
     assert match, func
     return match.group(0)
 
 
 def normal(src):
-    lines = [l for l in src.splitlines() if l.strip()]
+    lines = [l for l in src.splitlines() if l.strip() and not l.strip().startswith("#")]
     indent = min(len(l) - len(l.lstrip()) for l in lines)
     return "\n".join(l[indent:].rstrip() for l in lines)
 

@@ -135,6 +135,45 @@ class InboxAckStatusTest(RelayCase):
                 with open(path, "rb") as fh:
                     self.assertNotIn(b"secret-body", fh.read(), path)
 
+    def test_acked_body_leaves_the_wal_while_another_connection_is_open(self):
+        """Under waitress another request may hold the tenant file open, so closing ours does not clear the WAL."""
+        held = self.open_store(self.t["tenant"])
+        held.conn.execute("SELECT 1").fetchone()
+        self.send_ok(self.t[A1], [env(1, A1, A2, body="wal-secret-body")])
+        with open(held.path + "-wal", "rb") as fh:
+            self.assertIn(b"wal-secret-body", fh.read())
+        self.ack(self.t[A2], [{"id": msg_id(1), "result": "accepted", "event_id": "event-w"}])
+        for path in (held.path, held.path + "-wal"):
+            if os.path.exists(path):
+                with open(path, "rb") as fh:
+                    self.assertNotIn(b"wal-secret-body", fh.read(), path)
+
+    def test_acked_body_is_zeroed_in_a_shared_page(self):
+        """Bodies of neighbours stay on the same page; the acked one's bytes must not linger in its free space."""
+        self.send_ok(self.t[A1], [env(n, A1, A2, body="keep-%d-" % n + "k" * 300) for n in (1, 3)] +
+                     [env(2, A1, A2, body="gone-body-" + "g" * 300)])
+        self.ack(self.t[A2], [{"id": msg_id(2), "result": "accepted", "event_id": "event-g"}])
+        store = self.open_store(self.t["tenant"])
+        store.conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+        for path in (store.path, store.path + "-wal"):
+            if os.path.exists(path):
+                with open(path, "rb") as fh:
+                    data = fh.read()
+                self.assertNotIn(b"gone-body-", data, path)
+        with open(store.path, "rb") as fh:
+            self.assertIn(b"keep-1-", fh.read())
+
+    def test_expired_body_leaves_the_wal_too(self):
+        held = self.open_store(self.t["tenant"])
+        held.conn.execute("SELECT 1").fetchone()
+        self.send_ok(self.t[A1], [env(1, A1, A2, body="exp-secret-body")])
+        self.advance(days=8)
+        self.status(self.t[A1], [msg_id(1)])
+        for path in (held.path, held.path + "-wal"):
+            if os.path.exists(path):
+                with open(path, "rb") as fh:
+                    self.assertNotIn(b"exp-secret-body", fh.read(), path)
+
     def test_ack_duplicate_is_acked_too(self):
         self.send_ok(self.t[A1], [env(1, A1, A2)])
         self.ack(self.t[A2], [{"id": msg_id(1), "result": "duplicate", "event_id": "event-old"}])

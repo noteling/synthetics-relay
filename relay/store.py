@@ -1,0 +1,389 @@
+"""Storage: control.sqlite3 (tenants, tokens; relay/tenancy.py) and one tenants/<id>.sqlite3 per tenant holding
+routes, envelopes and the server-held question correlation table (P0-r3.1 §1-§3).
+
+Envelope states: stored -> fetched -> acked | rejected, or stored/fetched -> expired after 7 days. The body is
+deleted on ack, reject and expiry; the payload hash and metadata are kept 30 days after that, then purged.
+"""
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+import re
+from datetime import timedelta
+
+from . import tenancy
+from .tenancy import EMPLOYEE_RE, TENANT_ID_RE, _connect, format_ts
+
+MESSAGE_RE = re.compile(r"^message-[0-9a-f]{32}$")
+QUESTION_RE = re.compile(r"^question-[0-9a-f]{32}$")
+EVENT_RE = re.compile(r"^event-[A-Za-z0-9_-]{1,64}$")
+ERROR_RE = re.compile(r"^[a-z][a-z0-9_]{0,63}$")
+TS_RE = re.compile(r"^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(\.\d{1,6})?Z$")
+KINDS = ("message", "question", "hop")
+LEVELS = ("background", "normal", "urgent")
+MAX_BODY = 64 * 1024
+MAX_TEXT = 200
+EXPIRE_AFTER = timedelta(days=7)
+KEEP_AFTER = timedelta(days=30)
+MAILBOX_CAP = 1000
+
+REQUIRED = ("v", "id", "from", "to", "kind", "sent_at", "body")
+OPTIONAL = ("thread", "in_reply_to", "question_id", "answers", "recipient_work_id", "project", "level", "hop")
+
+TENANT_SCHEMA = """
+CREATE TABLE IF NOT EXISTS routes (
+  sender TEXT NOT NULL, recipient TEXT NOT NULL, created_at TEXT NOT NULL, PRIMARY KEY (sender, recipient));
+CREATE TABLE IF NOT EXISTS envelopes (
+  seq INTEGER PRIMARY KEY AUTOINCREMENT, id TEXT NOT NULL UNIQUE, sender TEXT NOT NULL, recipient TEXT NOT NULL,
+  kind TEXT NOT NULL, payload_sha256 TEXT NOT NULL, meta TEXT NOT NULL, body TEXT, answers TEXT, correlated INTEGER,
+  state TEXT NOT NULL, created_at TEXT NOT NULL, fetched_at TEXT, done_at TEXT, event_id TEXT, error TEXT,
+  late_reply INTEGER NOT NULL DEFAULT 0);
+CREATE INDEX IF NOT EXISTS envelopes_inbox ON envelopes(recipient, state, seq);
+CREATE INDEX IF NOT EXISTS envelopes_state ON envelopes(state, created_at);
+CREATE TABLE IF NOT EXISTS questions (
+  envelope_id TEXT PRIMARY KEY, asker TEXT NOT NULL, recipient TEXT NOT NULL, question_id TEXT NOT NULL,
+  state TEXT NOT NULL, created_at TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS counters (
+  employee TEXT NOT NULL, name TEXT NOT NULL, n INTEGER NOT NULL, PRIMARY KEY (employee, name));
+"""
+
+
+class Reject(Exception):
+    def __init__(self, error, retry=False):
+        Exception.__init__(self, error)
+        self.error = error
+        self.retry = retry
+
+
+def canonical(env):
+    return json.dumps(env, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+
+
+def validate_envelope(env):
+    """Closed schema, v1. Raises Reject (never retryable)."""
+    if not isinstance(env, dict):
+        raise Reject("not_an_object")
+    for key in env:
+        if key not in REQUIRED and key not in OPTIONAL:
+            raise Reject("unknown_field")
+    for key in REQUIRED:
+        if key not in env:
+            raise Reject("missing_field")
+    if env["v"] != 1 or isinstance(env["v"], bool):
+        raise Reject("bad_version")
+    if not isinstance(env["id"], str) or not MESSAGE_RE.match(env["id"]):
+        raise Reject("bad_id")
+    if env["kind"] not in KINDS:
+        raise Reject("unsupported_kind")
+    for key in ("from", "to", "body"):
+        if not isinstance(env[key], str):
+            raise Reject("bad_field")
+    if not isinstance(env["sent_at"], str) or not TS_RE.match(env["sent_at"]):
+        raise Reject("bad_field")
+    for key in ("thread", "in_reply_to", "answers", "recipient_work_id", "project"):
+        if key in env and (not isinstance(env[key], str) or not env[key] or len(env[key]) > MAX_TEXT):
+            raise Reject("bad_field")
+    if "level" in env and env["level"] not in LEVELS:
+        raise Reject("bad_field")
+    if "hop" in env and (env["kind"] != "hop" or not isinstance(env["hop"], dict)):
+        raise Reject("bad_field")
+    if env["kind"] == "question":
+        if not isinstance(env.get("question_id"), str) or not QUESTION_RE.match(env["question_id"]):
+            raise Reject("bad_question_id")
+    elif "question_id" in env:
+        raise Reject("bad_field")
+
+
+class Control(tenancy.Control):
+    """Vendored tenancy plus the relay's per-tenant routes (fail closed: no route, no delivery)."""
+
+    def _tenant(self, tenant_id):
+        if not self.conn.execute("SELECT 1 FROM tenants WHERE id = ?", (tenant_id,)).fetchone():
+            raise ValueError("no such tenant")
+        return TenantStore(self.data_dir, tenant_id)
+
+    def add_route(self, tenant_id, sender, recipient, both=False):
+        for emp in (sender, recipient):
+            if not EMPLOYEE_RE.match(emp or ""):
+                raise ValueError("routes are between employee IDs (employee-<32 hex>); humans are not routed")
+        store = self._tenant(tenant_id)
+        try:
+            pairs = [(sender, recipient)] + ([(recipient, sender)] if both else [])
+            for a, b in pairs:
+                store.conn.execute("INSERT OR IGNORE INTO routes (sender, recipient, created_at) VALUES (?, ?, ?)",
+                                   (a, b, format_ts(tenancy._now())))
+        finally:
+            store.close()
+
+    def remove_route(self, tenant_id, sender, recipient):
+        store = self._tenant(tenant_id)
+        try:
+            store.conn.execute("DELETE FROM routes WHERE sender = ? AND recipient = ?", (sender, recipient))
+        finally:
+            store.close()
+
+    def routes(self, tenant_id):
+        store = self._tenant(tenant_id)
+        try:
+            return [(r[0], r[1]) for r in store.conn.execute(
+                "SELECT sender, recipient FROM routes ORDER BY sender, recipient")]
+        finally:
+            store.close()
+
+
+class TenantStore(object):
+    """One tenant's file. The only object that holds a connection to it."""
+
+    def __init__(self, data_dir, tenant_id, create=False):
+        if not TENANT_ID_RE.match(tenant_id or ""):
+            raise ValueError("bad tenant id")
+        self.tenant_id = tenant_id
+        self.data_dir = data_dir
+        self.path = os.path.join(data_dir, "tenants", tenant_id + ".sqlite3")
+        if not create and not os.path.exists(self.path):
+            raise LookupError("tenant file missing")
+        self.conn = _connect(self.path)
+        self.conn.execute("PRAGMA secure_delete=ON")
+        if create:
+            self.conn.executescript(TENANT_SCHEMA)
+            os.chmod(self.path, 0o600)
+
+    def close(self):
+        self.conn.close()
+
+    def _tx(self):
+        self.conn.execute("BEGIN IMMEDIATE")
+
+    def _commit(self):
+        self.conn.execute("COMMIT")
+
+    def _rollback(self):
+        self.conn.execute("ROLLBACK")
+
+    def counter(self, employee, name):
+        row = self.conn.execute("SELECT n FROM counters WHERE employee = ? AND name = ?", (employee, name)).fetchone()
+        return row[0] if row else 0
+
+    def _count(self, employee, name):
+        self.conn.execute("INSERT INTO counters (employee, name, n) VALUES (?, ?, 1) "
+                          "ON CONFLICT(employee, name) DO UPDATE SET n = n + 1", (employee, name))
+
+    def _forget_bodies(self):
+        """Deleted bodies are zeroed in the main file (secure_delete); a checkpoint also drops old WAL frames."""
+        try:
+            self.conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+        except Exception:
+            pass
+
+    # ---- expiry -------------------------------------------------------------------------------
+    def sweep(self, now):
+        """Expire unacked mail older than 7 days (body deleted); purge metadata 30 days after it was done."""
+        expire_before = format_ts(now - EXPIRE_AFTER)
+        purge_before = format_ts(now - KEEP_AFTER)
+        self._tx()
+        try:
+            cur = self.conn.execute(
+                "UPDATE envelopes SET state = 'expired', body = NULL, done_at = ? "
+                "WHERE state IN ('stored', 'fetched') AND created_at <= ?", (format_ts(now), expire_before))
+            expired = cur.rowcount
+            purged = self.conn.execute("DELETE FROM envelopes WHERE done_at IS NOT NULL AND done_at <= ?",
+                                       (purge_before,)).rowcount
+            self.conn.execute("UPDATE questions SET state = 'expired' WHERE state = 'open' AND created_at <= ?",
+                              (purge_before,))
+            self.conn.execute("DELETE FROM questions WHERE created_at <= ? AND envelope_id NOT IN "
+                              "(SELECT id FROM envelopes)", (purge_before,))
+            self._commit()
+        except BaseException:
+            self._rollback()
+            raise
+        if expired:
+            self._forget_bodies()
+        return {"expired": expired, "purged": purged}
+
+    # ---- send ---------------------------------------------------------------------------------
+    def send(self, lines, label, now, mailbox_cap=MAILBOX_CAP):
+        results = []
+        self._tx()
+        try:
+            for text in lines:
+                if not text.strip():
+                    continue
+                try:
+                    env = json.loads(text)
+                except ValueError:
+                    results.append({"id": None, "result": "rejected", "error": "bad_json", "retry": False})
+                    continue
+                env_id = env.get("id") if isinstance(env, dict) and isinstance(env.get("id"), str) else None
+                try:
+                    results.append(self._send_one(env, label, now, mailbox_cap))
+                except Reject as exc:
+                    if exc.error == "id_conflict":
+                        self._count(label, "id_conflict")
+                    results.append({"id": env_id, "result": "rejected", "error": exc.error, "retry": exc.retry})
+            self._commit()
+        except BaseException:
+            self._rollback()
+            raise
+        return {"results": results}
+
+    def _send_one(self, env, label, now, mailbox_cap):
+        validate_envelope(env)
+        if env["from"] != label:
+            raise Reject("from_mismatch")
+        if not EMPLOYEE_RE.match(env["to"]):
+            raise Reject("bad_address")
+        sha = hashlib.sha256(canonical(env).encode("utf-8")).hexdigest()
+        row = self.conn.execute("SELECT payload_sha256, sender FROM envelopes WHERE id = ?", (env["id"],)).fetchone()
+        if row is not None:
+            if row[0] == sha and row[1] == label:
+                return {"id": env["id"], "result": "duplicate"}
+            raise Reject("id_conflict")
+        if len(env["body"].encode("utf-8")) > MAX_BODY:
+            raise Reject("body_too_large")
+        if not self.conn.execute("SELECT 1 FROM routes WHERE sender = ? AND recipient = ?",
+                                 (label, env["to"])).fetchone():
+            raise Reject("not_routed")
+        waiting = self.conn.execute("SELECT COUNT(*) FROM envelopes WHERE recipient = ? AND state IN "
+                                    "('stored', 'fetched')", (env["to"],)).fetchone()[0]
+        if waiting >= mailbox_cap:
+            raise Reject("mailbox_full", retry=True)
+        answers, correlated = self._correlate(env)
+        meta = {k: v for k, v in env.items() if k not in ("body", "answers")}
+        self.conn.execute(
+            "INSERT INTO envelopes (id, sender, recipient, kind, payload_sha256, meta, body, answers, correlated, "
+            "state, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'stored', ?)",
+            (env["id"], label, env["to"], env["kind"], sha, canonical(meta), env["body"], answers, correlated,
+             format_ts(now)))
+        if env["kind"] == "question":
+            self.conn.execute(
+                "INSERT INTO questions (envelope_id, asker, recipient, question_id, state, created_at) "
+                "VALUES (?, ?, ?, ?, 'open', ?)", (env["id"], label, env["to"], env["question_id"], format_ts(now)))
+        return {"id": env["id"], "result": "accepted"}
+
+    def _correlate(self, env):
+        """F1: (answers, correlated). The client's `answers` (or a matching in_reply_to) is only a hint naming the
+        question envelope; the server sets its own recorded question_id when (1) from is the question's recipient,
+        (2) to is its asker, (3) a route recipient -> asker exists, (4) the question is open. Else stripped."""
+        hint = env.get("answers")
+        row = None
+        if hint is not None:
+            row = self.conn.execute("SELECT asker, recipient, question_id, state FROM questions WHERE envelope_id = ?",
+                                    (hint,)).fetchone()
+        elif env.get("in_reply_to"):
+            row = self.conn.execute("SELECT asker, recipient, question_id, state FROM questions WHERE envelope_id = ?",
+                                    (env["in_reply_to"],)).fetchone()
+            if row is None:
+                return None, None
+        else:
+            return None, None
+        if row is None or env["kind"] == "question":
+            return None, 0
+        asker, recipient, question_id, state = row
+        routed = self.conn.execute("SELECT 1 FROM routes WHERE sender = ? AND recipient = ?",
+                                   (recipient, asker)).fetchone()
+        if env["from"] == recipient and env["to"] == asker and routed and state == "open":
+            return question_id, 1
+        return None, 0
+
+    # ---- inbox --------------------------------------------------------------------------------
+    def inbox(self, label, limit, after_seq, now):
+        """All unacked envelopes for this employee, oldest first. Fetching is never an ack (L1)."""
+        self._tx()
+        try:
+            rows = self.conn.execute(
+                "SELECT seq, id, meta, body, answers FROM envelopes WHERE recipient = ? AND state IN "
+                "('stored', 'fetched') AND seq > ? ORDER BY seq LIMIT ?", (label, after_seq, limit + 1)).fetchall()
+            page, more = rows[:limit], len(rows) > limit
+            out = []
+            for seq, env_id, meta, body, answers in page:
+                env = json.loads(meta)
+                env["body"] = body
+                if answers is not None:
+                    env["answers"] = answers
+                out.append(env)
+                self.conn.execute("UPDATE envelopes SET state = 'fetched', fetched_at = COALESCE(fetched_at, ?) "
+                                  "WHERE id = ? AND state = 'stored'", (format_ts(now), env_id))
+            self._commit()
+        except BaseException:
+            self._rollback()
+            raise
+        return {"envelopes": out, "next_page": ("p%d" % page[-1][0]) if more else None}
+
+    # ---- ack ----------------------------------------------------------------------------------
+    def ack(self, items, label, now):
+        results = []
+        forgot = False
+        self._tx()
+        try:
+            for item in items:
+                item_id = item.get("id") if isinstance(item, dict) else None
+                if not valid_ack(item):
+                    results.append({"id": item_id if isinstance(item_id, str) else None, "result": "invalid"})
+                    continue
+                row = self.conn.execute("SELECT state, answers FROM envelopes WHERE id = ? AND recipient = ?",
+                                        (item["id"], label)).fetchone()
+                if row is None or row[0] == "expired":
+                    results.append({"id": item["id"], "result": "unknown"})
+                    continue
+                if row[0] in ("acked", "rejected"):
+                    results.append({"id": item["id"], "result": "ok"})
+                    continue
+                if item["result"] in ("accepted", "duplicate"):
+                    self.conn.execute("UPDATE envelopes SET state = 'acked', body = NULL, done_at = ?, event_id = ? "
+                                      "WHERE id = ?", (format_ts(now), item["event_id"], item["id"]))
+                    closes = True
+                else:
+                    self.conn.execute("UPDATE envelopes SET state = 'rejected', body = NULL, done_at = ?, error = ?, "
+                                      "late_reply = ? WHERE id = ?",
+                                      (format_ts(now), item["error"], 1 if item.get("late_reply") else 0, item["id"]))
+                    closes = bool(item.get("late_reply"))
+                if closes and row[1] is not None:
+                    self.conn.execute("UPDATE questions SET state = 'answered' WHERE question_id = ? AND asker = ? "
+                                      "AND state = 'open'", (row[1], label))
+                forgot = True
+                results.append({"id": item["id"], "result": "ok"})
+            self._commit()
+        except BaseException:
+            self._rollback()
+            raise
+        if forgot:
+            self._forget_bodies()
+        return {"results": results}
+
+    # ---- status -------------------------------------------------------------------------------
+    def status(self, ids, label):
+        out = []
+        for env_id in ids:
+            row = self.conn.execute("SELECT state, event_id, error, correlated FROM envelopes WHERE id = ? AND "
+                                    "sender = ?", (env_id, label)).fetchone()
+            if row is None:
+                out.append({"id": env_id, "state": "unknown"})
+                continue
+            item = {"id": env_id, "state": row[0]}
+            if row[1] is not None:
+                item["event_id"] = row[1]
+            if row[2] is not None:
+                item["error"] = row[2]
+            if row[3] is not None:
+                item["correlated"] = bool(row[3])
+            out.append(item)
+        return {"statuses": out}
+
+
+ACK_FIELDS = ("id", "result", "event_id", "error", "late_reply")
+
+
+def valid_ack(item):
+    if not isinstance(item, dict) or any(k not in ACK_FIELDS for k in item):
+        return False
+    if not isinstance(item.get("id"), str) or not MESSAGE_RE.match(item["id"]):
+        return False
+    if "late_reply" in item and not isinstance(item["late_reply"], bool):
+        return False
+    if item.get("result") in ("accepted", "duplicate"):
+        return isinstance(item.get("event_id"), str) and bool(EVENT_RE.match(item["event_id"])) \
+            and "error" not in item and "late_reply" not in item
+    if item.get("result") == "rejected":
+        return isinstance(item.get("error"), str) and bool(ERROR_RE.match(item["error"])) and "event_id" not in item
+    return False
