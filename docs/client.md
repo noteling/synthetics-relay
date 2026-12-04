@@ -25,7 +25,11 @@ reported `pin_mismatch`; an identity error skips only that home, `pin_failed`):
 1. **Reconcile.** Every `channel uncertain` row is looked up in `status`: `acked` → `channel reconcile delivered`
    with receipt `relay:<tenant>:<recipient event id>` (`relay:<tenant>:hop:<id>` for a hop); `rejected`,
    `expired` or unknown → `reconcile failed`, which returns the row to pending; `stored`/`fetched` → left
-   uncertain (`uncertain_waiting`).
+   uncertain (`uncertain_waiting`). A question addressed by alias is reconciled with `--routed-to` = the alias
+   resolved again from the row's own `to` (never from client state, which the lease path drops), when the home
+   has `reconcile.routed_to` (synthetic #188, main e0a16ada). If the home lacks it, or the alias is no longer in
+   config, the row is still reconciled `delivered` and reported `reconciled_unrouted`: its answer will arrive
+   plain unless the operator records the route with `synthetics question-routed ID --to-id EMPLOYEE --by WHO`.
 2. **Poll** sent rows: `acked` → ack `delivered` with that receipt (plus `routed_to` for a question sent by
    alias); `rejected`/`expired` → `failed`; still `stored`/`fetched` 540 s after the claim (60 s before its lease
    ends) → ack `uncertain`, detail `relay_stored`, so the outbox shows the honest state and step 1 finishes it.
@@ -58,7 +62,7 @@ used only to fill a reply's `answers` hint. Hints older than 7 days (the relay's
 every pass.
 
 Known limits:
-- An alias-addressed question that ends `uncertain` and is reconciled `delivered` is not stamped with
-  `routed_to`, because `channel reconcile` has no `--routed-to`. Its answer arrives as a plain message
-  (`uncorrelated_reply`) and its hop notices are rejected. Closing this needs a synthetic change (reconcile with `--routed-to`).
+- An alias-addressed question reconciled `delivered` on a home older than synthetic e0a16ada (no
+  `reconcile.routed_to`) is not stamped with `routed_to` (`reconciled_unrouted`). Its answer arrives as a plain
+  message (`uncorrelated_reply`) and its hop notices are rejected; upgrade the home or run `question-routed`.
 - An inbound hop needs the home's `hop` feature; without it the hop is acked `rejected: hop_unsupported`.
