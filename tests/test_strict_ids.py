@@ -82,8 +82,8 @@ class StrictIdsTest(RelayCase):
         TenantStore(self.data_dir, tid).close()   # control
         with self.assertRaises(ValueError):
             TenantStore(self.data_dir, tid + NL)
-        with self.assertRaises(ValueError):
-            self.control.delete_tenant(tid + NL)
+        with self.assertRaisesRegex(ValueError, "bad tenant id"):
+            self.control.delete_tenant(tid + NL)   # refused by the pattern, not by the lookup (mutant F14)
 
 
 if __name__ == "__main__":
