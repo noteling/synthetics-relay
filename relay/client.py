@@ -382,7 +382,7 @@ class RelayClient(object):
             item = found.get(mid) or {"state": "unknown"}
             state = item.get("state")
             if state == "acked":
-                routed_to, unrouted = self.reconcile_route(row, features)
+                routed_to, unrouted = self.reconcile_route(home, row, features, item.get("recipient"))
                 result = home.channel.reconcile(mid, "delivered", self.receipt(row.get("kind"), mid,
                                                                                 item.get("event_id")),
                                                 routed_to=routed_to)
@@ -401,13 +401,26 @@ class RelayClient(object):
             else:
                 self.note(home, "reconcile_refused", message_id=mid, error=result.get("error"))
 
-    def reconcile_route(self, row, features):
-        """(routed_to, unrouted) for a row reconciled delivered: only an alias-addressed question has one."""
+    def reconcile_route(self, home, row, features, recipient=None):
+        """(routed_to, unrouted) for a row reconciled delivered: only an alias-addressed question has one.
+
+        The relay's status names the envelope's real recipient (relay #9 L1); that wins over the alias as configured
+        now, which may have been retargeted since the send. A difference is reported
+        `reconcile_recipient_mismatch`. A status without a well-formed recipient (an older relay) falls back to
+        config."""
         to = row.get("to")
         if row.get("kind") != "question" or EMPLOYEE_RE.fullmatch(to or ""):
             return None, False
-        target = self.resolve(to)
-        if target is None or "reconcile.routed_to" not in features:
+        configured = self.resolve(to)
+        if not (isinstance(recipient, str) and EMPLOYEE_RE.fullmatch(recipient)):
+            recipient = None
+        if "reconcile.routed_to" not in features:
+            return None, True
+        if recipient is not None and recipient != configured:
+            self.note(home, "reconcile_recipient_mismatch", message_id=row["message_id"], recipient=recipient,
+                      configured=configured)
+        target = recipient or configured
+        if target is None:
             return None, True
         return target, False
 
@@ -555,7 +568,7 @@ class RelayClient(object):
                     questions[row["event_id"]] = {"env": env["id"], "at": iso(self.clock())}
             elif row.get("result") == "rejected":
                 acks.append({"id": env["id"], "result": "rejected",
-                             "error": code if code and ERROR_RE.match(code) else "rejected"})
+                             "error": code if code and ERROR_RE.fullmatch(code) else "rejected"})
         if acks:
             try:
                 self.transport.request("POST", "/v1/ack", home.token, lines=acks)
@@ -589,7 +602,7 @@ class RelayClient(object):
             self.note(home, "hop_held", envelope=env["id"])
             return None
         self.note(home, "hop_rejected", envelope=env["id"], error=code)
-        return {"id": env["id"], "result": "rejected", "error": code if code and ERROR_RE.match(code) else "rejected"}
+        return {"id": env["id"], "result": "rejected", "error": code if code and ERROR_RE.fullmatch(code) else "rejected"}
 
     def question_unsettled(self, home, question_id):
         if not question_id:
