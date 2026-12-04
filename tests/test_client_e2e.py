@@ -340,6 +340,9 @@ class ClientEndToEnd(RelayCase):
         self.assertEqual(hops, [])                       # never an inbox event
         sent = [m for m in report["b"] if m["what"] == "acked_delivered"]
         self.assertEqual(len(sent), 1)
+        state = self.relay_state("b", sent[0]["message_id"])
+        self.assertEqual((state["state"], state["receipt"]),
+                         ("delivered", "relay:%s:hop:%s" % (self.tenant_id, sent[0]["message_id"])))
 
     def test_hop_is_held_while_the_question_delivery_is_uncertain(self):
         asked = self.syn("ask", self.home("a"), to=self.emp("b"), body="ok?", key="q9")
