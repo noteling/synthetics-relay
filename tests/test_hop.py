@@ -69,6 +69,24 @@ class HopShapeTest(RelayCase):
         res = self.send_ok(self.t[A2], [env(200, A2, A1, hop=GOOD)])["results"][0]
         self.assertEqual((res["result"], res["error"]), ("rejected", "bad_field"))
 
+    # -- R4b: a hop is no inbox event, so its ack carries no event_id; status says acked ----------------------
+
+    def test_hop_is_acked_without_an_event_id(self):
+        self.assertEqual(self.result(300, GOOD)["result"], "accepted")
+        res = self.ack(self.t[A1], [{"id": msg_id(300), "result": "accepted"}])
+        self.assertEqual(res["results"][0]["result"], "ok")
+        status = self.status(self.t[A2], [msg_id(300)])["statuses"][0]
+        self.assertEqual(status["state"], "acked")
+        self.assertNotIn("event_id", status)
+
+    def test_hop_ack_with_an_event_id_and_message_ack_without_one_are_invalid(self):
+        self.result(301, GOOD)
+        self.send_ok(self.t[A2], [env(302, A2, A1)])
+        res = self.ack(self.t[A1], [{"id": msg_id(301), "result": "accepted", "event_id": "event-x"},
+                                    {"id": msg_id(302), "result": "accepted"}])
+        self.assertEqual([r["result"] for r in res["results"]], ["invalid", "invalid"])
+        self.assertEqual(len(self.inbox(self.t[A1])["envelopes"]), 2)
+
 
 if __name__ == "__main__":
     unittest.main()
