@@ -106,6 +106,12 @@ class ClientUnit(unittest.TestCase):
         self.client([Home(A1, channel, "tok")], transport).run_once()
         self.assertEqual(transport.posted("/v1/ack"), [[{"id": msg_id(1), "result": "rejected", "error": "not_routed"}]])
 
+    def test_8_inbound_reject_code_with_a_trailing_newline_is_acked_plain_rejected(self):
+        channel = FakeChannel(A1, [{"result": "rejected", "error": {"code": "not_routed\n", "message": "no"}}])
+        transport = FakeTransport([envelope(1)])
+        self.client([Home(A1, channel, "tok")], transport).run_once()
+        self.assertEqual(transport.posted("/v1/ack"), [[{"id": msg_id(1), "result": "rejected", "error": "rejected"}]])
+
     # -- L4: a home whose identity isn't its configured employee is left out and never touched ---------------
 
     def test_pin_mismatch_leaves_the_home_out(self):
