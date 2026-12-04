@@ -1,7 +1,7 @@
 """R4a: relay-client end to end against the in-process relay and two (or three) scratch Synthetics homes, each a
 separate "host" with its own token, channel key and client state. The homes are driven only through the channel
 contract by the client; the test itself reads them through a subprocess (SYNTHETIC_SRC, a noteling/synthetic
-checkout with relay R3, main b8258dd5 or later)."""
+checkout with relay R3, main b8258dd5 or later; the #188 reconcile test needs e0a16ada or later)."""
 import json
 import os
 import subprocess
@@ -372,6 +372,29 @@ class ClientEndToEnd(RelayCase):
         self.assertEqual(self.syn("question", self.home("a"), id=asked["id"]).get("to_id"), self.emp("b"))
         event = self.received("b", asked["message_id"])[0]
         reply = self.syn("send", self.home("b"), to=self.emp("a"), body="yes", key="r7", in_reply_to=event["id"])
+        self.run_hosts("b", "a")
+        self.assertEqual(self.syn("question", self.home("a"), id=asked["id"])["status"], "answered")
+        self.assertEqual(self.received("a", reply["id"])[0].get("reply_to"), asked["id"])
+
+    def test_alias_question_reconciled_after_lease_expiry_is_routed_and_correlated(self):
+        # #188 n1: the lease path drops the inflight entry; reconcile re-resolves the alias from the row's `to`
+        # and records routed_to, so B's answer still answers the question (it would otherwise arrive plain).
+        out = self.cli(self.home("a"), "channel", "register", "relay", "--source-prefix", "relay:", "--key-file",
+                       self.hosts["a"]["key"], "--route", self.emp("b"), "--route", self.emp("c"), "--route", "bee")
+        self.assertEqual(out.returncode, 0, out.stderr)
+        self.clients["a"] = self.client("a", aliases={"bee": self.emp("b")})
+        asked = self.syn("ask", self.home("a"), to="bee", body="by alias, slowly?", key="q8")
+        self.run_hosts("a")
+        self.advance(seconds=541)
+        self.run_hosts("a")                              # lease about to end: uncertain, relay_stored
+        self.assertEqual(self.relay_state("a", asked["message_id"])["state"], "uncertain")
+        self.run_hosts("b")
+        report = self.run_hosts("a")
+        self.assertIn("reconciled_delivered", [r["what"] for r in report["a"]])
+        self.assertEqual(self.relay_state("a", asked["message_id"])["state"], "delivered")
+        self.assertEqual(self.syn("question", self.home("a"), id=asked["id"]).get("to_id"), self.emp("b"))
+        event = self.received("b", asked["message_id"])[0]
+        reply = self.syn("send", self.home("b"), to=self.emp("a"), body="yes", key="r8", in_reply_to=event["id"])
         self.run_hosts("b", "a")
         self.assertEqual(self.syn("question", self.home("a"), id=asked["id"])["status"], "answered")
         self.assertEqual(self.received("a", reply["id"])[0].get("reply_to"), asked["id"])

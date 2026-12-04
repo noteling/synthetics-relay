@@ -33,7 +33,7 @@ from urllib import error as urlerror
 from urllib import parse as urlparse
 from urllib import request as urlrequest
 
-EMPLOYEE_RE = re.compile(r"^employee-[0-9a-f]{32}$")
+EMPLOYEE_RE = re.compile(r"employee-[0-9a-f]{32}")   # always fullmatch: re.match with $ accepts a trailing "\n"
 ERROR_RE = re.compile(r"^[a-z][a-z0-9_]{0,63}$")
 LOCAL_HOSTS = ("127.0.0.1", "localhost", "::1")
 BATCH = 50
@@ -174,10 +174,12 @@ class Channel(object):
             raise ConfigError("channel uncertain failed (exit %s): %s" % (code, rows[:1]))
         return rows
 
-    def reconcile(self, message_id, outcome, receipt=None):
+    def reconcile(self, message_id, outcome, receipt=None, routed_to=None):
         args = ["--message", message_id, "--outcome", outcome, "--by", "relay-client"]
         if receipt:
             args += ["--receipt", receipt]
+        if routed_to:
+            args += ["--routed-to", routed_to]    # synthetic #188, feature reconcile.routed_to
         code, rows = self.call("reconcile", *args)
         return rows[0] if rows else {"result": "rejected", "error": {"code": "exit_%s" % code}}
 
@@ -295,7 +297,7 @@ class RelayClient(object):
             homes.append(Home(item["employee_id"], channel, token))
         aliases = cfg.get("aliases") or {}
         for name, target in aliases.items():
-            if not EMPLOYEE_RE.match(target or ""):
+            if not EMPLOYEE_RE.fullmatch(target or ""):
                 raise ConfigError("alias %r must name an employee ID" % name)
         return cls(cfg["tenant"], homes, transport or HttpTransport(cfg["server"]), State(cfg["state"]),
                    aliases=aliases)
@@ -325,7 +327,7 @@ class RelayClient(object):
         self.report = []
         for home in self.homes:
             features = home.channel.features()
-            self.reconcile(home)
+            self.reconcile(home, features)
             self.poll(home)
             self.inbound(home, features)
             self.outbound(home, features)
@@ -352,9 +354,15 @@ class RelayClient(object):
 
     # -- reconcile (R4b) -----------------------------------------------------------------------------------
 
-    def reconcile(self, home):
+    def reconcile(self, home, features=()):
         """The only way out of `uncertain` (contract §4): acked -> delivered with the relay receipt; rejected,
-        expired or unknown -> failed, which returns the row to pending; stored/fetched -> left uncertain."""
+        expired or unknown -> failed, which returns the row to pending; stored/fetched -> left uncertain.
+
+        An alias-addressed question reconciled delivered gets routed_to (synthetic #188), re-resolved from the
+        row's own `to` and never from inflight state, which the lease path and this method both drop (Vesper's
+        n1). A home without `reconcile.routed_to`, or an alias no longer in config, is still recorded delivered
+        (it was), and reported `reconciled_unrouted`: its answer will arrive plain unless the operator runs
+        `synthetics question-routed`."""
         rows = home.channel.uncertain()
         unsettled = set()
         self.unsettled[home.employee_id] = unsettled
@@ -374,9 +382,11 @@ class RelayClient(object):
             item = found.get(mid) or {"state": "unknown"}
             state = item.get("state")
             if state == "acked":
+                routed_to, unrouted = self.reconcile_route(row, features)
                 result = home.channel.reconcile(mid, "delivered", self.receipt(row.get("kind"), mid,
-                                                                                item.get("event_id")))
-                outcome = "delivered"
+                                                                                item.get("event_id")),
+                                                routed_to=routed_to)
+                outcome = "unrouted" if unrouted else "delivered"
             elif state in ("rejected", "expired", "unknown"):
                 result = home.channel.reconcile(mid, "failed")
                 outcome = "failed"
@@ -385,18 +395,30 @@ class RelayClient(object):
                 continue
             if result.get("result") in ("recorded", "duplicate"):
                 unsettled.discard(row.get("question_id"))
+                if outcome == "unrouted":
+                    self.note(home, "reconciled_delivered", message_id=mid, relay_state=state)
                 self.note(home, "reconciled_" + outcome, message_id=mid, relay_state=state)
             else:
                 self.note(home, "reconcile_refused", message_id=mid, error=result.get("error"))
+
+    def reconcile_route(self, row, features):
+        """(routed_to, unrouted) for a row reconciled delivered: only an alias-addressed question has one."""
+        to = row.get("to")
+        if row.get("kind") != "question" or EMPLOYEE_RE.fullmatch(to or ""):
+            return None, False
+        target = self.resolve(to)
+        if target is None or "reconcile.routed_to" not in features:
+            return None, True
+        return target, False
 
     # -- outbound ------------------------------------------------------------------------------------------
 
     def resolve(self, to):
         """A canonical employee ID as is; an alias from config; else None (unknown_alias)."""
-        if EMPLOYEE_RE.match(to or ""):
+        if EMPLOYEE_RE.fullmatch(to or ""):
             return to
         target = self.aliases.get(to or "")
-        return target if EMPLOYEE_RE.match(target or "") else None
+        return target if EMPLOYEE_RE.fullmatch(target or "") else None
 
     def refuse(self, home, mid, reason, retryable=False):
         home.channel.ack([{"v": 1, "message_id": mid, "outcome": "failed", "retryable": retryable,
