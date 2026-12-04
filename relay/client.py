@@ -1,19 +1,22 @@
-"""relay-client (P0-r3.1 §3), slice R4a: outbound, inbound feed and question correlation.
+"""relay-client (P0-r3.1 §3), slices R4a and R4b: outbound, inbound feed, question correlation, reconcile, lease
+expiry, hop notices, alias-addressed rows and the recipient pin on inbound.
 
 One process per host. It talks to each local home only through the Synthetics channel contract (`python -m synthetics
---home H channel ...`, never Store) and to the relay only over its HTTP API. R4a carries messages and questions and
-correlates answers; R4b adds reconcile, lease expiry, hops, aliases and the recipient pin on inbound.
+--home H channel ...`, never Store) and to the relay only over its HTTP API.
 
 Invariants kept here (§3):
   (a) envelope id = the sender's message_id, fed as external_id with a per-tenant source `relay:<tenant>`, so a
       redelivered envelope is a duplicate in the recipient home;
   (b) a pending row whose sender is not the home's pinned identity is acked failed (not retryable) before any
       network call;
+  (c) an inbox envelope whose `to` is not the home's pinned identity is acked rejected `wrong_recipient` and never
+      fed;
   (d) a reply carries `answers` only as a hint; the inbound side feeds `question_id` only from the server's own
       value, so no client can make a reply correlated.
 
 Config (JSON): {"server": URL, "tenant": TENANT_ID, "state": PATH,
                 "synthetics": [argv...] (default [python3, -m, synthetics]), "pythonpath": PATH or null,
+                "aliases": {NAME: EMPLOYEE_ID} (optional),
                 "homes": [{"home": PATH, "employee_id": ID, "key_file": PATH, "token_file": PATH}]}
 Token and key files are read at start and never put in argv or logs.
 """
@@ -25,6 +28,7 @@ import re
 import subprocess
 import sys
 import tempfile
+from datetime import datetime, timedelta, timezone
 from urllib import error as urlerror
 from urllib import parse as urlparse
 from urllib import request as urlrequest
@@ -33,6 +37,21 @@ EMPLOYEE_RE = re.compile(r"^employee-[0-9a-f]{32}$")
 ERROR_RE = re.compile(r"^[a-z][a-z0-9_]{0,63}$")
 LOCAL_HOSTS = ("127.0.0.1", "localhost", "::1")
 BATCH = 50
+LEASE = timedelta(seconds=600)          # the channel's claim lease (contract §4)
+LEASE_MARGIN = timedelta(seconds=60)    # ack uncertain this long before the lease ends
+HINT_KEEP = timedelta(days=7)           # the relay expires unacked questions after 7 days; older hints are useless
+
+
+def utcnow():
+    return datetime.now(timezone.utc)
+
+
+def iso(moment):
+    return moment.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
+
+
+def parse_ts(text):
+    return datetime.fromisoformat(text[:-1] + "+00:00" if text.endswith("Z") else text)
 
 
 class ConfigError(Exception):
@@ -146,13 +165,30 @@ class Channel(object):
     def inbound(self, items):
         return self.call("inbound", lines=items)[1]
 
+    def hop(self, items):
+        return self.call("hop", lines=items)[1]
+
+    def uncertain(self):
+        code, rows = self.call("uncertain")
+        if code != 0:
+            raise ConfigError("channel uncertain failed (exit %s): %s" % (code, rows[:1]))
+        return rows
+
+    def reconcile(self, message_id, outcome, receipt=None):
+        args = ["--message", message_id, "--outcome", outcome, "--by", "relay-client"]
+        if receipt:
+            args += ["--receipt", receipt]
+        code, rows = self.call("reconcile", *args)
+        return rows[0] if rows else {"result": "rejected", "error": {"code": "exit_%s" % code}}
+
 
 # ---- state ----------------------------------------------------------------------------------------------------
 
 class State(object):
-    """Client-local JSON (0600, atomic replace). `questions[home][event_id] = envelope id` remembers which inbound
-    event was a question, only to fill a reply's `answers` hint (it carries no authority, §3). `inflight[message_id]`
-    is a sent message waiting for the recipient's ack."""
+    """Client-local JSON (0600, atomic replace). `questions[home][event_id] = {env: envelope id, at}` remembers which
+    inbound event was a question, only to fill a reply's `answers` hint (it carries no authority, §3); entries older
+    than the relay's 7-day expiry are pruned (n3). `inflight[message_id]` is a sent message waiting for the
+    recipient's ack while its claim lasts."""
 
     def __init__(self, path):
         self.path = path
@@ -163,6 +199,19 @@ class State(object):
             data = {}
         self.questions = data.get("questions") or {}
         self.inflight = data.get("inflight") or {}
+
+    def hint(self, employee_id, event_id):
+        value = (self.questions.get(employee_id) or {}).get(event_id or "")
+        return value.get("env") if isinstance(value, dict) else value
+
+    def prune(self, now):
+        cutoff = iso(now - HINT_KEEP)
+        for home, hints in self.questions.items():
+            for event_id, value in list(hints.items()):
+                if not isinstance(value, dict):
+                    hints[event_id] = {"env": value, "at": iso(now)}   # an R4a entry: kept, dated from now
+                elif value.get("at", "") < cutoff:
+                    del hints[event_id]
 
     def save(self):
         folder = os.path.dirname(os.path.abspath(self.path))
@@ -198,8 +247,8 @@ def sent_at(value):
     return value if isinstance(value, str) and value.endswith("Z") else value.replace("+00:00", "Z")
 
 
-def envelope(row, hint):
-    env = {"v": 1, "id": row["message_id"], "from": row["sender"], "to": row["to"], "kind": row["kind"],
+def envelope(row, hint, to=None):
+    env = {"v": 1, "id": row["message_id"], "from": row["sender"], "to": to or row["to"], "kind": row["kind"],
            "sent_at": sent_at(row["created_at"]), "body": row["body"]}
     for key in ("thread", "recipient_work_id", "project"):
         if row.get(key):
@@ -208,6 +257,11 @@ def envelope(row, hint):
         env["level"] = row["level"]
     if row["kind"] == "question":
         env["question_id"] = row["question_id"]
+    elif row["kind"] == "hop":
+        hop = dict(row.get("hop") or {})
+        if hop.get("since"):
+            hop["since"] = sent_at(hop["since"])
+        env["hop"] = hop
     elif hint:
         env["answers"] = hint          # a hint only: the server sets or strips the real value (F1)
         env["in_reply_to"] = hint
@@ -222,9 +276,12 @@ class Home(object):
 
 
 class RelayClient(object):
-    def __init__(self, tenant, homes, transport, state):
+    def __init__(self, tenant, homes, transport, state, aliases=None, clock=None):
         self.tenant, self.homes, self.transport, self.state = tenant, homes, transport, state
+        self.aliases = dict(aliases or {})
+        self.clock = clock or utcnow
         self.report = []
+        self.unsettled = {}
 
     @classmethod
     def from_config(cls, path, transport=None):
@@ -236,7 +293,12 @@ class RelayClient(object):
                 token = handle.read().strip()
             channel = Channel(item["home"], item["key_file"], cfg.get("synthetics"), cfg.get("pythonpath"))
             homes.append(Home(item["employee_id"], channel, token))
-        return cls(cfg["tenant"], homes, transport or HttpTransport(cfg["server"]), State(cfg["state"]))
+        aliases = cfg.get("aliases") or {}
+        for name, target in aliases.items():
+            if not EMPLOYEE_RE.match(target or ""):
+                raise ConfigError("alias %r must name an employee ID" % name)
+        return cls(cfg["tenant"], homes, transport or HttpTransport(cfg["server"]), State(cfg["state"]),
+                   aliases=aliases)
 
     def note(self, home, what, **fields):
         self.report.append(dict(fields, home=home.employee_id, what=what))
@@ -258,44 +320,130 @@ class RelayClient(object):
         return pinned
 
     def run_once(self):
+        """Per home: reconcile uncertain rows, poll sent ones (so a question's delivery is recorded before a hop for
+        it is fed), feed the inbox, then send what is pending."""
         self.report = []
         for home in self.homes:
-            self.inbound(home)
-            self.outbound(home)
+            features = home.channel.features()
+            self.reconcile(home)
             self.poll(home)
+            self.inbound(home, features)
+            self.outbound(home, features)
+        self.state.prune(self.clock())
         self.state.save()
         return self.report
 
+    def receipt(self, kind, message_id, event_id):
+        if kind == "hop":
+            return "relay:%s:hop:%s" % (self.tenant, message_id)   # a hop is no inbox event (contract §4.1)
+        return "relay:%s:%s" % (self.tenant, event_id)
+
+    def statuses(self, home, ids):
+        """{id: status item} from the relay, in batches; TransportDown propagates."""
+        out = {}
+        for start in range(0, len(ids), BATCH):
+            chunk = ids[start:start + BATCH]
+            status, body = self.transport.request("GET", "/v1/status", home.token, query="ids=" + ",".join(chunk))
+            if status != 200:
+                raise TransportDown("status answered %d" % status, reached=True)
+            for item in (body or {}).get("statuses") or []:
+                out[item.get("id")] = item
+        return out
+
+    # -- reconcile (R4b) -----------------------------------------------------------------------------------
+
+    def reconcile(self, home):
+        """The only way out of `uncertain` (contract §4): acked -> delivered with the relay receipt; rejected,
+        expired or unknown -> failed, which returns the row to pending; stored/fetched -> left uncertain."""
+        rows = home.channel.uncertain()
+        unsettled = set()
+        self.unsettled[home.employee_id] = unsettled
+        if not rows:
+            return
+        for row in rows:
+            self.state.inflight.pop(row["message_id"], None)   # the claim is gone; reconcile owns it now
+            if row.get("question_id"):
+                unsettled.add(row["question_id"])
+        try:
+            found = self.statuses(home, [row["message_id"] for row in rows])
+        except TransportDown:
+            self.note(home, "reconcile_down", count=len(rows))
+            return
+        for row in rows:
+            mid = row["message_id"]
+            item = found.get(mid) or {"state": "unknown"}
+            state = item.get("state")
+            if state == "acked":
+                result = home.channel.reconcile(mid, "delivered", self.receipt(row.get("kind"), mid,
+                                                                                item.get("event_id")))
+                outcome = "delivered"
+            elif state in ("rejected", "expired", "unknown"):
+                result = home.channel.reconcile(mid, "failed")
+                outcome = "failed"
+            else:
+                self.note(home, "uncertain_waiting", message_id=mid, relay_state=state)
+                continue
+            if result.get("result") in ("recorded", "duplicate"):
+                unsettled.discard(row.get("question_id"))
+                self.note(home, "reconciled_" + outcome, message_id=mid, relay_state=state)
+            else:
+                self.note(home, "reconcile_refused", message_id=mid, error=result.get("error"))
+
     # -- outbound ------------------------------------------------------------------------------------------
 
-    def outbound(self, home):
-        hints = self.state.questions.get(home.employee_id) or {}
+    def resolve(self, to):
+        """A canonical employee ID as is; an alias from config; else None (unknown_alias)."""
+        if EMPLOYEE_RE.match(to or ""):
+            return to
+        target = self.aliases.get(to or "")
+        return target if EMPLOYEE_RE.match(target or "") else None
+
+    def refuse(self, home, mid, reason, retryable=False):
+        home.channel.ack([{"v": 1, "message_id": mid, "outcome": "failed", "retryable": retryable,
+                           "detail": {"reason": reason}}])
+        self.note(home, reason, message_id=mid)
+
+    def outbound(self, home, features):
         for row in home.channel.pending():
             mid = row["message_id"]
-            if row.get("kind") == "hop" or not EMPLOYEE_RE.match(row.get("to") or ""):
-                self.note(home, "deferred", message_id=mid)   # hops and aliases: R4b
-                continue
             if mid in self.state.inflight:
                 continue
             claimed = home.channel.claim(mid)
             if not claimed or claimed.get("state") != "claimed":
                 continue
             if claimed.get("sender") != home.employee_id:
-                # (b): refused before any network call.
-                home.channel.ack([{"v": 1, "message_id": mid, "outcome": "failed", "retryable": False,
-                                   "detail": {"reason": "sender_mismatch"}}])
-                self.note(home, "sender_mismatch", message_id=mid)
+                self.refuse(home, mid, "sender_mismatch")      # (b): refused before any network call
                 continue
-            env = envelope(claimed, hints.get(claimed.get("in_reply_to") or ""))
+            to = self.resolve(claimed.get("to"))
+            if to is None:
+                self.refuse(home, mid, "unknown_alias")
+                continue
+            routed_to = None
+            if to != claimed.get("to") and claimed.get("kind") == "question":
+                if "ack.routed_to" not in features:
+                    self.refuse(home, mid, "needs_routed_to")  # its answer could never be correlated (F2)
+                    continue
+                routed_to = to
+            env = envelope(claimed, self.state.hint(home.employee_id, claimed.get("in_reply_to")), to=to)
             try:
                 status, body = self.transport.request("POST", "/v1/send", home.token, lines=[env])
             except TransportDown as exc:
-                # The claim lapses and the row returns to pending; a resend is a duplicate on the server.
-                self.note(home, "send_down", message_id=mid, reached=exc.reached)
+                if exc.reached:
+                    # It may be stored: never a blind resend; reconcile decides from status.
+                    home.channel.ack([{"v": 1, "message_id": mid, "outcome": "uncertain",
+                                       "detail": {"reason": "relay_send_unknown"}}])
+                    self.note(home, "send_uncertain", message_id=mid)
+                else:
+                    self.refuse(home, mid, "relay_unreachable", retryable=True)
                 continue
             result = (body or {}).get("results", [{}])[0] if status == 200 else {}
             if result.get("result") in ("accepted", "duplicate"):
-                self.state.inflight[mid] = {"home": home.employee_id}
+                entry = {"home": home.employee_id, "claimed_at": iso(self.clock()), "kind": claimed.get("kind")}
+                if claimed.get("question_id"):
+                    entry["question_id"] = claimed["question_id"]
+                if routed_to:
+                    entry["routed_to"] = routed_to
+                self.state.inflight[mid] = entry
                 self.note(home, "sent", message_id=mid)
             else:
                 error = result.get("error") or "http_%d" % status
@@ -304,37 +452,44 @@ class RelayClient(object):
                 self.note(home, "send_rejected", message_id=mid, error=error)
 
     def poll(self, home):
-        ids = [mid for mid, item in sorted(self.state.inflight.items()) if item["home"] == home.employee_id]
-        if not ids:
+        mine = sorted((mid, item) for mid, item in self.state.inflight.items() if item["home"] == home.employee_id)
+        if not mine:
             return
         try:
-            status, body = self.transport.request("GET", "/v1/status", home.token, query="ids=" + ",".join(ids))
+            found = self.statuses(home, [mid for mid, _ in mine])
         except TransportDown:
-            return
-        if status != 200:
-            return
-        for item in body.get("statuses") or []:
-            mid, state = item.get("id"), item.get("state")
+            return   # the claim's own lease turns it uncertain if this lasts; reconcile takes it from there
+        now = self.clock()
+        for mid, entry in mine:
+            item = found.get(mid) or {"state": "unknown"}
+            state = item.get("state")
             if state == "acked":
                 ack = {"v": 1, "message_id": mid, "outcome": "delivered",
-                       "receipt": "relay:%s:%s" % (self.tenant, item.get("event_id"))}
+                       "receipt": self.receipt(entry.get("kind"), mid, item.get("event_id"))}
+                if entry.get("routed_to"):
+                    ack["routed_to"] = entry["routed_to"]          # alias-addressed question (F2, R3 G4)
             elif state in ("rejected", "expired", "unknown"):
                 ack = {"v": 1, "message_id": mid, "outcome": "failed", "retryable": state == "unknown",
                        "detail": {"relay_state": state, "relay_error": item.get("error")}}
             else:
-                continue   # stored/fetched: the recipient hasn't acked yet
+                claimed_at = parse_ts(entry.get("claimed_at") or iso(now))
+                if now - claimed_at < LEASE - LEASE_MARGIN:
+                    continue   # stored/fetched: the recipient hasn't acked yet
+                # The lease is about to end with the recipient offline: say so (outbox_stuck shows it) and let
+                # reconcile record the outcome once status says acked, rejected or expired.
+                ack = {"v": 1, "message_id": mid, "outcome": "uncertain", "detail": {"reason": "relay_stored"}}
             rows = home.channel.ack([ack])
+            self.state.inflight.pop(mid, None)
             if rows and rows[0].get("result") in ("recorded", "duplicate"):
-                self.state.inflight.pop(mid, None)
-                self.note(home, "acked_" + ack["outcome"], message_id=mid)
+                self.note(home, "uncertain_stored" if ack["outcome"] == "uncertain" else "acked_" + ack["outcome"],
+                          message_id=mid)
             else:
-                # e.g. the claim lapsed: drop it here; pending will list it again and the resend is a duplicate.
-                self.state.inflight.pop(mid, None)
+                # e.g. the claim lapsed into uncertain: reconcile takes it on the next pass.
                 self.note(home, "ack_refused", message_id=mid, rows=rows)
 
     # -- inbound -------------------------------------------------------------------------------------------
 
-    def inbound(self, home):
+    def inbound(self, home, features):
         try:
             status, body = self.transport.request("GET", "/v1/inbox", home.token, query="limit=%d" % BATCH)
         except TransportDown:
@@ -344,27 +499,38 @@ class RelayClient(object):
         acks = []
         questions = self.state.questions.setdefault(home.employee_id, {})
         for env in body.get("envelopes") or []:
+            if env.get("to") != home.employee_id:
+                # (c): mail for anyone but the pinned employee is never fed.
+                acks.append({"id": env.get("id"), "result": "rejected", "error": "wrong_recipient"})
+                self.note(home, "wrong_recipient", envelope=env.get("id"))
+                continue
             if env.get("kind") == "hop":
-                self.note(home, "deferred", envelope=env.get("id"))   # R4b
+                ack = self.inbound_hop(home, env, features)
+                if ack:
+                    acks.append(ack)
                 continue
             line = self.feed_line(env)
             rows = home.channel.inbound([line])
             row = rows[0] if rows else {}
             code = (row.get("error") or {}).get("code")
+            plain = None
             if row.get("result") == "rejected" and code == "invalid_state" and "question_id" in line:
                 # The home won't take it as that question's answer: fed again as a plain message; the server
-                # closes its row on our ack (§3). The channel says late_reply only when the question is closed
-                # and the sender is its recipient; otherwise it is delivered uncorrelated.
+                # closes its row on our ack and reports it uncorrelated (`plain`, Vesper R4a L2). The channel
+                # says late_reply only when the question is closed and the sender is its recipient.
                 late = bool((row.get("error") or {}).get("late_reply"))
                 line.pop("question_id")
                 rows = home.channel.inbound([line])
                 row = rows[0] if rows else {}
                 code = (row.get("error") or {}).get("code")
+                plain = {"plain": True, "late_reply": True} if late else {"plain": True}
                 self.note(home, "late_reply" if late else "uncorrelated_reply", envelope=env["id"])
             if row.get("result") in ("accepted", "duplicate") and row.get("event_id"):
-                acks.append({"id": env["id"], "result": row["result"], "event_id": row["event_id"]})
+                ack = {"id": env["id"], "result": row["result"], "event_id": row["event_id"]}
+                ack.update(plain or {})
+                acks.append(ack)
                 if env.get("kind") == "question":
-                    questions[row["event_id"]] = env["id"]
+                    questions[row["event_id"]] = {"env": env["id"], "at": iso(self.clock())}
             elif row.get("result") == "rejected":
                 acks.append({"id": env["id"], "result": "rejected",
                              "error": code if code and ERROR_RE.match(code) else "rejected"})
@@ -373,6 +539,43 @@ class RelayClient(object):
                 self.transport.request("POST", "/v1/ack", home.token, lines=acks)
             except TransportDown:
                 pass   # the inbox lists them again; feeding again is a duplicate (a)
+
+    def inbound_hop(self, home, env, features):
+        """A hop notice goes to `channel hop` (contract §4.1), never into the inbox. Returns the relay ack, or None
+        to leave it in the relay inbox for a later pass."""
+        if "hop" not in features:
+            self.note(home, "hop_unsupported", envelope=env["id"])
+            return {"id": env["id"], "result": "rejected", "error": "hop_unsupported"}
+        hop = env.get("hop") or {}
+        line = {"v": 1, "question_id": hop.get("question_id"), "hop": hop.get("hop"), "since": hop.get("since"),
+                "via": hop.get("via"), "sender": env["from"]}
+        if hop.get("person"):
+            line["person"] = hop["person"]
+        rows = home.channel.hop([line])
+        row = rows[0] if rows else {}
+        if row.get("result") in ("recorded", "duplicate", "stale"):
+            self.note(home, "hop_" + row["result"], envelope=env["id"])
+            return {"id": env["id"], "result": "accepted"}
+        code = (row.get("error") or {}).get("code")
+        if row.get("result") != "rejected":
+            self.note(home, "hop_failed", envelope=env["id"])
+            return None
+        if code == "invalid_state" and self.question_unsettled(home, hop.get("question_id")):
+            # Vesper's #187 note: the home takes a hop only from the channel that delivered the question, and
+            # that delivery is still claimed or uncertain here. Hold it (no ack) until it is settled; the relay
+            # inbox lists it again next pass.
+            self.note(home, "hop_held", envelope=env["id"])
+            return None
+        self.note(home, "hop_rejected", envelope=env["id"], error=code)
+        return {"id": env["id"], "result": "rejected", "error": code if code and ERROR_RE.match(code) else "rejected"}
+
+    def question_unsettled(self, home, question_id):
+        if not question_id:
+            return False
+        if question_id in self.unsettled.get(home.employee_id, ()):
+            return True
+        return any(item.get("question_id") == question_id and item["home"] == home.employee_id
+                   for item in self.state.inflight.values())
 
     def feed_line(self, env):
         line = {"v": 1, "kind": "message", "external_id": env["id"], "occurred_at": env["sent_at"],

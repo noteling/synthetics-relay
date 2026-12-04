@@ -29,8 +29,8 @@ After telemetry v1 (S1-S3 + #177). Earlier only if a real second computer is com
 
 Design: P0-r3.1 (sha256 `f0f5af648613a6f39ba39f1e4aad33f90485bddfe96ab788680d858fe19b01de`), accepted by Codex.
 Stdlib only (Python 3.12+); `waitress` is used by `serve` when installed. No deploy yet (later slices).
-`relay/client.py` is the per-host relay-client (R4a: outbound, inbound feed, answer correlation; see
-docs/client.md).
+`relay/client.py` is the per-host relay-client (R4a: outbound, inbound feed, answer correlation; R4b: reconcile,
+lease expiry, hops, aliases, recipient pin; see docs/client.md).
 
 Run the suite: `./scripts/test.sh` (add `TELEMETRY_SRC=<telemetry checkout at the commit in relay/TELEMETRY_PIN>`
 to run the source-parity half, and `SYNTHETIC_SRC=<noteling/synthetic checkout with relay R3, b8258dd5 or later>`
@@ -41,7 +41,7 @@ to run the client end-to-end tests against scratch homes).
 |---|---|
 | `POST /v1/send` | NDJSON, at most 50 envelopes and 512 KiB. Per line `accepted`, `duplicate` or `rejected` with `error` and `retry` |
 | `GET /v1/inbox?limit=50[&page=<cursor>]` | every unacked envelope to the token's employee, oldest first. Fetching is never an ack; `page` only continues one listing |
-| `POST /v1/ack` | per line `{id, result: accepted\|duplicate\|rejected, event_id?, error?, late_reply?}`; only the recipient can ack. The body is deleted |
+| `POST /v1/ack` | per line `{id, result: accepted\|duplicate\|rejected, event_id?, error?, late_reply?, plain?}`; only the recipient can ack. `event_id` is required on an accepted ack, except for a hop, which has none. `plain: true` says the asker's home fed a reply as a plain message, so `status` reports it uncorrelated. The body is deleted |
 | `GET /v1/status?ids=a,b` | for ids the token's employee sent: `stored\|fetched\|acked\|rejected\|expired\|unknown`, the recipient `event_id` once acked, `correlated` for answers |
 
 Envelope (closed schema): `{v: 1, id: message-<32hex>, from, to, kind: message|question|hop, sent_at, body, thread?,

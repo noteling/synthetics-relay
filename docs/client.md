@@ -1,4 +1,4 @@
-# relay-client (R4a)
+# relay-client (R4a + R4b)
 
 One `relay-client` per host carries mail between this host's Synthetics homes and the relay. It uses only the
 Synthetics channel contract (`synthetics channel ...`) and the relay's HTTP API; it never opens a home's database.
@@ -9,6 +9,7 @@ Config (JSON, keep it and every file it names outside the homes, mode 0600):
 
     {"server": "https://relay.example", "tenant": "<tenant id>", "state": "/path/relay-client.state.json",
      "synthetics": ["python3", "-m", "synthetics"], "pythonpath": null,
+     "aliases": {"codex-manager": "employee-<32 hex>"},
      "homes": [{"home": "/path/home", "employee_id": "employee-<32 hex>",
                 "key_file": "/path/relay.key", "token_file": "/path/relay.token"}]}
 
@@ -18,18 +19,46 @@ employee only (same-host pairs stay with Fieldpost). The token is the employee's
 Run it from a host timer, not inside an employee session: the client passes its environment through, so a channel
 started with `SYNTHETICS_SESSION_RUN` set refuses (`in_session`) and the pass reports the home `pin_failed`.
 
-A pass, per home: pin the home (`channel identity` must equal `employee_id`, else the home is skipped and reported
-`pin_mismatch`; an identity error skips only that home, `pin_failed`), fetch the
-inbox and feed each envelope (`source relay:<tenant>`, `external_id` = envelope id, the Fieldpost header block,
-`question_id` only from the server's `answers`), ack the relay, then send pending outbox rows and poll `status`
-for sent ones: `acked` acks the home `delivered` with receipt `relay:<tenant>:<recipient event id>`;
-`rejected`/`expired` ack `failed`. A reply the home won't take as its question's answer (`invalid_state`) is fed
-again as a plain message and acked `accepted`; it is reported `late_reply` when the channel says so
-(`error.late_reply`), else `uncorrelated_reply`. Channel output is split on `\n` only (the channel writes
-non-ASCII as is, so U+2028/U+2029/U+0085 can appear inside a line).
+A pass, per home, after pinning it (`channel identity` must equal `employee_id`, else the home is skipped and
+reported `pin_mismatch`; an identity error skips only that home, `pin_failed`):
 
-What R4a does not do yet (R4b): reconcile an `uncertain` row, lease expiry (`uncertain`, detail `relay_stored`),
-hops, alias-addressed rows (left pending, reported `deferred`), and the recipient check on inbound. A send the
-relay could not take is left claimed; the claim lapses, the row returns to pending and the resend is a duplicate.
-Also left for R4b: the server still reports `correlated: true` in `status` for a reply the asker fed plain (Vesper
-R4a L2), and the client's `questions` map is never pruned (n3).
+1. **Reconcile.** Every `channel uncertain` row is looked up in `status`: `acked` → `channel reconcile delivered`
+   with receipt `relay:<tenant>:<recipient event id>` (`relay:<tenant>:hop:<id>` for a hop); `rejected`,
+   `expired` or unknown → `reconcile failed`, which returns the row to pending; `stored`/`fetched` → left
+   uncertain (`uncertain_waiting`).
+2. **Poll** sent rows: `acked` → ack `delivered` with that receipt (plus `routed_to` for a question sent by
+   alias); `rejected`/`expired` → `failed`; still `stored`/`fetched` 540 s after the claim (60 s before its lease
+   ends) → ack `uncertain`, detail `relay_stored`, so the outbox shows the honest state and step 1 finishes it.
+3. **Inbound.** Fetch the inbox. An envelope whose `to` is not the pinned employee is acked `rejected:
+   wrong_recipient` and never fed (invariant c). A hop goes to `channel hop` (sender = envelope `from`) and is
+   acked `accepted` with no event id when the home says `recorded`, `duplicate` or `stale`. Every other envelope
+   is fed with `source relay:<tenant>` (per tenant, not per host, so a sender that moves hosts is still deduped),
+   `external_id` = envelope id, the Fieldpost header block, and `question_id` only from the server's `answers`.
+   A reply the home won't take as its question's answer (`invalid_state`) is fed again as a plain message and
+   acked `accepted` with `plain: true` (and `late_reply: true` when the channel says `error.late_reply`), so the
+   relay's `status` reports it `correlated: false`; the client reports `late_reply` or `uncorrelated_reply`.
+4. **Outbound.** Claim each pending row, then: a sender that isn't the pinned employee → `failed`
+   `sender_mismatch` (invariant b); a `to` that is neither an employee ID nor a configured alias → `failed`
+   `unknown_alias`; a question addressed by alias when the home's channel lacks `ack.routed_to` → `failed`
+   `needs_routed_to`. Otherwise send with `to` = the canonical ID. If the relay may have received the send but
+   the answer was lost (timeout, reset, 5xx, 429) → `uncertain`, detail `relay_send_unknown`, never a blind
+   resend; a refused connection → `failed` retryable, detail `relay_unreachable`.
+
+Channel output is split on `\n` only (the channel writes non-ASCII as is, so U+2028/U+2029/U+0085 can appear
+inside a line).
+
+**Held hops.** A home takes a hop only from the channel that delivered the question. If the hop arrives while that
+question's delivery is still claimed or uncertain here, `channel hop` says `invalid_state`; the client then
+leaves the hop unacked (`hop_held`) and the relay lists it again next pass, after reconcile. Any other
+`invalid_state` is acked `rejected`. Held hops stay in the 50-envelope inbox page, so many of them at once delay
+newer mail until their questions settle.
+
+**State.** The client keeps `inflight` (sent rows within their lease) and a hint map of inbound question events
+used only to fill a reply's `answers` hint. Hints older than 7 days (the relay's question expiry) are pruned on
+every pass.
+
+Known limits:
+- An alias-addressed question that ends `uncertain` and is reconciled `delivered` is not stamped with
+  `routed_to`, because `channel reconcile` has no `--routed-to`. Its answer arrives as a plain message
+  (`uncorrelated_reply`) and its hop notices are rejected. Closing this needs a synthetic change (reconcile with `--routed-to`).
+- An inbound hop needs the home's `hop` feature; without it the hop is acked `rejected: hop_unsupported`.
