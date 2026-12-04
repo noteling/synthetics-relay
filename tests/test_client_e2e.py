@@ -101,6 +101,7 @@ class ClientEndToEnd(RelayCase):
     def client(self, name):
         host = self.hosts[name]
         channel = Channel(host["home"], host["key"], pythonpath=SRC)
+        channel.env = dict(self.env)   # the tests pass their own env, without SYNTHETICS_SESSION_RUN (Vesper L1)
         client = RelayClient(self.tenant_id, [Home(host["emp"], channel, host["token"])], self.transport,
                              State(host["state"]))
         self.assertEqual(len(client.pin()), 1)
@@ -139,6 +140,22 @@ class ClientEndToEnd(RelayCase):
         self.assertEqual(state["state"], "delivered")
         message = self.syn("message", self.home("a"), id=sent["id"])
         self.assertEqual(message["deliveries"][-1]["receipt"], "relay:%s:%s" % (self.tenant_id, event["id"]))
+
+    def test_line_separators_in_bodies_both_ways(self):
+        # The channel writes ensure_ascii=False: U+2028/U+2029/U+0085 must not split its stdout lines (Vesper M1).
+        text = "one two three\u0085four"
+        out = self.syn("send", self.home("a"), to=self.emp("b"), body="A says " + text, key="s1")
+        self.run_hosts("a", "b", "a")
+        got = self.received("b", out["id"])
+        self.assertEqual(len(got), 1)
+        self.assertTrue(got[0]["body"].endswith("A says " + text), got[0]["body"])
+        self.assertEqual(self.relay_state("a", out["id"])["state"], "delivered")
+        back = self.syn("send", self.home("b"), to=self.emp("a"), body="B says " + text, key="s2")
+        self.run_hosts("b", "a", "b")
+        got = self.received("a", back["id"])
+        self.assertEqual(len(got), 1)
+        self.assertTrue(got[0]["body"].endswith("B says " + text), got[0]["body"])
+        self.assertEqual(self.relay_state("b", back["id"])["state"], "delivered")
 
     # -- question -> answer ---------------------------------------------------------------------------------
 
