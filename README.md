@@ -28,10 +28,13 @@ After telemetry v1 (S1-S3 + #177). Earlier only if a real second computer is com
 ## R1: server core (this code)
 
 Design: P0-r3.1 (sha256 `f0f5af648613a6f39ba39f1e4aad33f90485bddfe96ab788680d858fe19b01de`), accepted by Codex.
-Stdlib only (Python 3.12+); `waitress` is used by `serve` when installed. No client, no deploy yet (later slices).
+Stdlib only (Python 3.12+); `waitress` is used by `serve` when installed. No deploy yet (later slices).
+`relay/client.py` is the per-host relay-client (R4a: outbound, inbound feed, answer correlation; see
+docs/client.md).
 
 Run the suite: `./scripts/test.sh` (add `TELEMETRY_SRC=<telemetry checkout at the commit in relay/TELEMETRY_PIN>`
-to run the source-parity half).
+to run the source-parity half, and `SYNTHETIC_SRC=<noteling/synthetic checkout with relay R3, b8258dd5 or later>`
+to run the client end-to-end tests against scratch homes).
 
 ### Routes (all need a `relay` bearer token; tenant and employee come only from the token)
 | route | does |

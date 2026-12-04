@@ -126,9 +126,56 @@ class UpgradeTest(RelayCase):
         self.assertIsNone(got[msg_id(21)])
         self.assertEqual(got[msg_id(2)], msg_id(1))
 
+    def test_backfill_picks_the_oldest_of_two_exact_matches(self):
+        """Vesper R1 L1: two open question envelopes match the reply on every clause (same question_id, asker and
+        recipient). The backfill can't tell which one the reply named, so it takes the oldest (created_at, then
+        envelope id), as the docstring says; mutant u6 (ORDER BY ... DESC) picked the newer one and survived."""
+        self.send_ok(self.t[A1], [env(1, A1, A2, kind="question", question_id=q_id(1))])
+        self.advance(seconds=1)
+        self.send_ok(self.t[A1], [env(7, A1, A2, kind="question", question_id=q_id(1))])
+        self.send_ok(self.t[A2], [env(2, A2, A1, answers=msg_id(7))])
+        self.downgrade()
+        store = self.open_store(self.t["tenant"])
+        got = dict(store.conn.execute("SELECT id, answers_envelope FROM envelopes"))
+        self.assertEqual(got[msg_id(2)], msg_id(1))
+
+
     def test_a_new_file_is_left_alone(self):
         TenantStore(self.data_dir, self.t["tenant"]).close()
         self.assertEqual(columns(self.path).count("answers_envelope"), 1)
+
+
+class OpenFailureTest(RelayCase):
+    def test_connection_closed_when_upgrade_raises(self):
+        """Vesper R1 n5: if _upgrade raises inside __init__, the caller gets no object to close, so __init__ must
+        close the connection it opened."""
+        from unittest import mock
+        import relay.store as store_module
+        t = self.tenant("Alpha")
+        opened = []
+
+        class Tracked(object):
+            def __init__(self, conn):
+                self._conn, self.closed = conn, False
+
+            def __getattr__(self, name):
+                return getattr(self._conn, name)
+
+            def close(self):
+                self.closed = True
+                self._conn.close()
+
+        def tracked_connect(path):
+            conn = Tracked(store_module.tenancy._connect(path))
+            opened.append(conn)
+            return conn
+
+        with mock.patch.object(store_module, "_connect", tracked_connect), \
+                mock.patch.object(TenantStore, "_upgrade", side_effect=RuntimeError("upgrade failed")):
+            with self.assertRaises(RuntimeError):
+                TenantStore(self.data_dir, t["tenant"])
+        self.assertEqual(len(opened), 1)
+        self.assertTrue(opened[0].closed)
 
 
 if __name__ == "__main__":
