@@ -25,11 +25,16 @@ reported `pin_mismatch`; an identity error skips only that home, `pin_failed`):
 1. **Reconcile.** Every `channel uncertain` row is looked up in `status`: `acked` → `channel reconcile delivered`
    with receipt `relay:<tenant>:<recipient event id>` (`relay:<tenant>:hop:<id>` for a hop); `rejected`,
    `expired` or unknown → `reconcile failed`, which returns the row to pending; `stored`/`fetched` → left
-   uncertain (`uncertain_waiting`). A question addressed by alias is reconciled with `--routed-to` = the alias
-   resolved again from the row's own `to` (never from client state, which the lease path drops), when the home
-   has `reconcile.routed_to` (synthetic #188, main e0a16ada). If the home lacks it, or the alias is no longer in
-   config, the row is still reconciled `delivered` and reported `reconciled_unrouted`: its answer will arrive
-   plain unless the operator records the route with `synthetics question-routed ID --to-id EMPLOYEE --by WHO`.
+   uncertain (`uncertain_waiting`). A question addressed by alias is reconciled with `--routed-to` = the
+   envelope's real recipient from `status` (relay #9), or, from an older relay without it, the alias resolved
+   again from the row's own `to` (never from client state, which the lease path drops), when the home has
+   `reconcile.routed_to` (synthetic #188, main e0a16ada). If the alias now names someone else (it was
+   retargeted after the send), the status recipient is stamped and the pass reports
+   `reconcile_recipient_mismatch` with both. If the home lacks the feature, or there is no recipient from either
+   source, the row is still reconciled `delivered` and reported `reconciled_delivered` and `reconciled_unrouted`
+   (a refused reconcile reports only `reconcile_refused`); its answer will arrive plain unless the operator records
+   the route with `synthetics question-routed ID --to-id EMPLOYEE --by WHO`. A recorded unrouted reconcile still
+   settles the question, so a hop notice for it is rejected, not held.
 2. **Poll** sent rows: `acked` → ack `delivered` with that receipt (plus `routed_to` for a question sent by
    alias); `rejected`/`expired` → `failed`; still `stored`/`fetched` 540 s after the claim (60 s before its lease
    ends) → ack `uncertain`, detail `relay_stored`, so the outbox shows the honest state and step 1 finishes it.

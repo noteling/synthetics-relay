@@ -84,7 +84,7 @@ def _inbox(app, scope, environ):
         raise HTTPError(400, "limit must be 1-50")
     after = 0
     if "page" in q:
-        if not PAGE_RE.match(q["page"]):
+        if not PAGE_RE.fullmatch(q["page"]):
             raise HTTPError(400, "bad page cursor")
         after = int(q["page"][1:])
     return scope.store.inbox(scope.token["label"], limit, after, app.clock())
@@ -102,7 +102,7 @@ def _ack(app, scope, environ):
 
 def _status(app, scope, environ):
     ids = [i for i in _query(environ).get("ids", "").split(",") if i]
-    if not ids or len(ids) > MAX_IDS or not all(MESSAGE_RE.match(i) for i in ids):
+    if not ids or len(ids) > MAX_IDS or not all(MESSAGE_RE.fullmatch(i) for i in ids):
         raise HTTPError(400, "ids: 1-%d message ids, comma separated" % MAX_IDS)
     return scope.store.status(ids, scope.token["label"])
 

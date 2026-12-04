@@ -22,6 +22,7 @@ from datetime import datetime, timezone
 TENANT_ID_RE = re.compile(r"^t_[0-9a-f]{16}$")
 EMPLOYEE_RE = re.compile(r"^employee-[0-9a-f]{32}$")
 HOST_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
+# Always .fullmatch: re.match with `$` accepts one trailing "\n" (relay #8). The patterns keep telemetry's text.
 TOKEN_KINDS = ("relay",)
 
 CONTROL_SCHEMA = """
@@ -96,9 +97,9 @@ class Control(object):
     def issue_token(self, tenant_id, kind, label, host=None):
         if kind not in TOKEN_KINDS:
             raise ValueError("token kind must be one of %s" % ", ".join(TOKEN_KINDS))
-        if not EMPLOYEE_RE.match(label or ""):
+        if not EMPLOYEE_RE.fullmatch(label or ""):
             raise ValueError("label must be an employee ID (employee-<32 hex>)")
-        if not HOST_RE.match(host or ""):
+        if not HOST_RE.fullmatch(host or ""):
             raise ValueError("--host: letters, digits and . _ -, at most 64")
         if not self.conn.execute("SELECT 1 FROM tenants WHERE id = ?", (tenant_id,)).fetchone():
             raise ValueError("no such tenant")
@@ -112,7 +113,7 @@ class Control(object):
     def delete_tenant(self, tenant_id):
         """Remove a tenant: its control rows (tokens) and its file (routes, envelopes, questions). Irreversible.
         Telemetry's version, without its viewers and sessions (the relay has none)."""
-        if not TENANT_ID_RE.match(tenant_id or ""):
+        if not TENANT_ID_RE.fullmatch(tenant_id or ""):
             raise ValueError("bad tenant id")
         conn = self.conn
         conn.execute("BEGIN IMMEDIATE")

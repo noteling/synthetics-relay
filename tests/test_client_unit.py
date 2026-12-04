@@ -106,6 +106,12 @@ class ClientUnit(unittest.TestCase):
         self.client([Home(A1, channel, "tok")], transport).run_once()
         self.assertEqual(transport.posted("/v1/ack"), [[{"id": msg_id(1), "result": "rejected", "error": "not_routed"}]])
 
+    def test_8_inbound_reject_code_with_a_trailing_newline_is_acked_plain_rejected(self):
+        channel = FakeChannel(A1, [{"result": "rejected", "error": {"code": "not_routed\n", "message": "no"}}])
+        transport = FakeTransport([envelope(1)])
+        self.client([Home(A1, channel, "tok")], transport).run_once()
+        self.assertEqual(transport.posted("/v1/ack"), [[{"id": msg_id(1), "result": "rejected", "error": "rejected"}]])
+
     # -- L4: a home whose identity isn't its configured employee is left out and never touched ---------------
 
     def test_pin_mismatch_leaves_the_home_out(self):
@@ -232,18 +238,19 @@ class ClientUnit(unittest.TestCase):
                 "to": to, "body": "by alias", "sender": A1, "created_at": "2026-12-03T12:00:00.000000Z",
                 "attempt": 0, "level": "normal", "state": "uncertain"}
 
-    def reconcile_once(self, row, features=None, aliases=None, inflight=None):
-        channel = FakeChannel(A1, uncertain_rows=[row], features=features)
+    def reconcile_once(self, row, features=None, aliases=None, inflight=None, status=None, reconcile_result=None,
+                       full_report=False):
+        channel = FakeChannel(A1, uncertain_rows=[row], features=features, reconcile_result=reconcile_result)
         if features is None:
             channel.feature_set = FakeChannel.FEATURES | {"reconcile.routed_to"}
-        transport = FakeTransport(statuses=[{"id": row["message_id"], "state": "acked",
-                                             "event_id": "event-" + "f" * 32}])
+        transport = FakeTransport(statuses=[dict({"id": row["message_id"], "state": "acked",
+                                                  "event_id": "event-" + "f" * 32}, **(status or {}))])
         client = self.client([Home(A1, channel, "tok")], transport)
         client.aliases = {"bee": A2} if aliases is None else aliases
         if inflight is not None:
             client.state.inflight[row["message_id"]] = inflight
         report = client.run_once()
-        return channel.reconciles, [r["what"] for r in report]
+        return channel.reconciles, (report if full_report else [r["what"] for r in report])
 
     def test_alias_question_reconciled_delivered_carries_routed_to(self):
         # No inflight entry at all (state lost, or the lease path already popped it): routed_to comes from `to`.
@@ -280,6 +287,55 @@ class ClientUnit(unittest.TestCase):
         client.aliases = {"bee": A2}
         client.run_once()
         self.assertEqual([(r["outcome"], r["routed_to"]) for r in channel.reconciles], [("failed", None)])
+
+    # -- relay #9 L1: the relay's recorded recipient wins over the current alias config -------------------------
+
+    def test_L1_status_recipient_is_preferred_and_a_retargeted_alias_is_reported(self):
+        # The alias moved from A3 to A2 between send and reconcile: the relay delivered to A3, so A3 is stamped.
+        reconciles, report = self.reconcile_once(self.uncertain_question(), status={"recipient": A3},
+                                                 full_report=True)
+        self.assertEqual([(r["outcome"], r["routed_to"]) for r in reconciles], [("delivered", A3)])
+        mismatch = [r for r in report if r["what"] == "reconcile_recipient_mismatch"]
+        self.assertEqual([(r["message_id"], r["recipient"], r["configured"]) for r in mismatch],
+                         [(msg_id(9), A3, A2)])
+        self.assertNotIn("reconciled_unrouted", [r["what"] for r in report])
+
+    def test_L1_matching_status_recipient_reports_no_mismatch(self):
+        reconciles, whats = self.reconcile_once(self.uncertain_question(), status={"recipient": A2})
+        self.assertEqual([r["routed_to"] for r in reconciles], [A2])
+        self.assertNotIn("reconcile_recipient_mismatch", whats)
+
+    def test_L1_status_recipient_routes_even_when_the_alias_is_gone_from_config(self):
+        reconciles, whats = self.reconcile_once(self.uncertain_question(), aliases={}, status={"recipient": A3})
+        self.assertEqual([(r["outcome"], r["routed_to"]) for r in reconciles], [("delivered", A3)])
+        self.assertNotIn("reconciled_unrouted", whats)
+        self.assertIn("reconcile_recipient_mismatch", whats)   # configured: none
+
+    def test_L1_a_malformed_status_recipient_is_ignored_for_the_config_target(self):
+        for bad in (A3 + "\n", "david", 7):
+            reconciles, whats = self.reconcile_once(self.uncertain_question(), status={"recipient": bad})
+            self.assertEqual([r["routed_to"] for r in reconciles], [A2], repr(bad))
+            self.assertNotIn("reconcile_recipient_mismatch", whats)
+
+    def test_L1_status_recipient_never_routes_a_home_without_the_feature_or_a_canonical_question(self):
+        reconciles, whats = self.reconcile_once(self.uncertain_question(), features=FakeChannel.FEATURES,
+                                                status={"recipient": A3})
+        self.assertEqual([r["routed_to"] for r in reconciles], [None])
+        self.assertIn("reconciled_unrouted", whats)
+        reconciles, _ = self.reconcile_once(self.uncertain_question(to=A2), status={"recipient": A2})
+        self.assertEqual([r["routed_to"] for r in reconciles], [None])
+
+    # -- relay #9 n1: report lines on the unrouted path ------------------------------------------------------
+
+    def test_n1_recorded_unrouted_reconcile_reports_delivered_and_unrouted_once_each(self):
+        _, whats = self.reconcile_once(self.uncertain_question(), aliases={})
+        self.assertEqual([w for w in whats if w.startswith("reconcile")],
+                         ["reconciled_delivered", "reconciled_unrouted"])
+
+    def test_n1_refused_unrouted_reconcile_reports_only_refused(self):
+        _, whats = self.reconcile_once(self.uncertain_question(), aliases={},
+                                       reconcile_result={"result": "rejected", "error": {"code": "invalid_state"}})
+        self.assertEqual([w for w in whats if w.startswith("reconcile")], ["reconcile_refused"])
 
     # -- hop held / rejected (Vesper's PR #6 survivors L2-L4) ----------------------------------------------------
 
@@ -335,6 +391,27 @@ class ClientUnit(unittest.TestCase):
         self.assertIn("hop_rejected", whats)
         self.assertEqual(transport.posted("/v1/ack"), [[{"id": msg_id(10), "result": "rejected",
                                                           "error": "invalid_state"}]])
+
+    def test_L2_unrouted_recorded_reconcile_settles_the_question_so_an_invalid_hop_is_rejected(self):
+        # relay #9 L2 (Vesper's v8): an alias question reconciled delivered but unrouted is settled like any other
+        # recorded reconcile, so its hop notice is rejected, not held forever.
+        channel = FakeChannel(A1, uncertain_rows=[self.uncertain_question()], hop_result=self.INVALID)
+        transport = FakeTransport([self.hop_envelope()],
+                                  statuses=[{"id": msg_id(9), "state": "acked", "event_id": "event-" + "f" * 32}])
+        client = self.client([Home(A1, channel, "tok")], transport)
+        client.aliases = {}
+        whats = [r["what"] for r in client.run_once()]
+        self.assertIn("reconciled_unrouted", whats)
+        self.assertIn("hop_rejected", whats)
+        self.assertEqual(transport.posted("/v1/ack"), [[{"id": msg_id(10), "result": "rejected",
+                                                          "error": "invalid_state"}]])
+
+    def test_8_a_channel_error_code_with_a_trailing_newline_is_acked_plain_rejected(self):
+        channel = FakeChannel(A1, hop_result={"result": "rejected", "error": {"code": "no_such_thing\n"}})
+        transport = FakeTransport([self.hop_envelope()])
+        self.client([Home(A1, channel, "tok")], transport).run_once()
+        self.assertEqual(transport.posted("/v1/ack"), [[{"id": msg_id(10), "result": "rejected",
+                                                          "error": "rejected"}]])
 
     def test_L4_home_without_the_hop_feature_rejects_hop_unsupported(self):
         # w14: never fed to the channel and never held: acked rejected so the asker's relay row closes.

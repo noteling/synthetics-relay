@@ -127,6 +127,7 @@ class InboxAckStatusTest(RelayCase):
         self.assertEqual(res["results"], [{"id": msg_id(1), "result": "ok"}])
         st = self.status(self.t[A1], [msg_id(1)])["statuses"][0]
         self.assertEqual((st["state"], st["event_id"]), ("acked", "event-abc"))
+        self.assertEqual(st["recipient"], A2)   # relay #9 L1: the sender's own envelope names who it went to
         self.assertEqual(self.inbox(self.t[A2])["envelopes"], [])
         store = self.open_store(self.t["tenant"])
         row = store.conn.execute("SELECT body FROM envelopes WHERE id = ?", (msg_id(1),)).fetchone()
@@ -237,6 +238,7 @@ class InboxAckStatusTest(RelayCase):
         self.send_ok(self.t[A1], [env(1, A1, A2)])
         self.assertEqual(self.status(self.t[A2], [msg_id(1)])["statuses"][0]["state"], "unknown")
         self.assertEqual(self.status(self.t[A1], [msg_id(7)])["statuses"][0]["state"], "unknown")
+        self.assertNotIn("recipient", self.status(self.t[A2], [msg_id(1)])["statuses"][0])   # not A2's envelope
 
     def test_status_ids_capped(self):
         resp = call(self.app, "GET", "/v1/status", headers=bearer(self.t[A1]),

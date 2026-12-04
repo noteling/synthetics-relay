@@ -81,14 +81,14 @@ def validate_envelope(env):
             raise Reject("missing_field")
     if env["v"] != 1 or isinstance(env["v"], bool):
         raise Reject("bad_version")
-    if not isinstance(env["id"], str) or not MESSAGE_RE.match(env["id"]):
+    if not isinstance(env["id"], str) or not MESSAGE_RE.fullmatch(env["id"]):
         raise Reject("bad_id")
     if env["kind"] not in KINDS:
         raise Reject("unsupported_kind")
     for key in ("from", "to", "body"):
         if not isinstance(env[key], str):
             raise Reject("bad_field")
-    if not isinstance(env["sent_at"], str) or not TS_RE.match(env["sent_at"]):
+    if not isinstance(env["sent_at"], str) or not TS_RE.fullmatch(env["sent_at"]):
         raise Reject("bad_field")
     for key in ("thread", "in_reply_to", "answers", "recipient_work_id", "project"):
         if key in env and (not isinstance(env[key], str) or not env[key] or len(env[key]) > MAX_TEXT):
@@ -100,7 +100,7 @@ def validate_envelope(env):
     if env["kind"] == "hop" and not valid_hop(env.get("hop")):
         raise Reject("bad_hop")
     if env["kind"] == "question":
-        if not isinstance(env.get("question_id"), str) or not QUESTION_RE.match(env["question_id"]):
+        if not isinstance(env.get("question_id"), str) or not QUESTION_RE.fullmatch(env["question_id"]):
             raise Reject("bad_question_id")
     elif "question_id" in env:
         raise Reject("bad_field")
@@ -112,11 +112,11 @@ def valid_hop(hop):
     if not isinstance(hop, dict) or any(k not in HOP_FIELDS for k in hop):
         return False
     for key in ("question_id", "via"):
-        if not isinstance(hop.get(key), str) or not QUESTION_RE.match(hop[key]):
+        if not isinstance(hop.get(key), str) or not QUESTION_RE.fullmatch(hop[key]):
             return False
     if hop.get("hop") not in HOPS:
         return False
-    if not isinstance(hop.get("since"), str) or not TS_RE.match(hop["since"]):
+    if not isinstance(hop.get("since"), str) or not TS_RE.fullmatch(hop["since"]):
         return False
     person = hop.get("person")
     if hop["hop"] == "with-person":
@@ -134,7 +134,7 @@ class Control(tenancy.Control):
 
     def add_route(self, tenant_id, sender, recipient, both=False):
         for emp in (sender, recipient):
-            if not EMPLOYEE_RE.match(emp or ""):
+            if not EMPLOYEE_RE.fullmatch(emp or ""):
                 raise ValueError("routes are between employee IDs (employee-<32 hex>); humans are not routed")
         store = self._tenant(tenant_id)
         try:
@@ -165,7 +165,7 @@ class TenantStore(object):
     """One tenant's file. The only object that holds a connection to it."""
 
     def __init__(self, data_dir, tenant_id, create=False):
-        if not TENANT_ID_RE.match(tenant_id or ""):
+        if not TENANT_ID_RE.fullmatch(tenant_id or ""):
             raise ValueError("bad tenant id")
         self.tenant_id = tenant_id
         self.data_dir = data_dir
@@ -290,7 +290,7 @@ class TenantStore(object):
         validate_envelope(env)
         if env["from"] != label:
             raise Reject("from_mismatch")
-        if not EMPLOYEE_RE.match(env["to"]):
+        if not EMPLOYEE_RE.fullmatch(env["to"]):
             raise Reject("bad_address")
         sha = hashlib.sha256(canonical(env).encode("utf-8")).hexdigest()
         row = self.conn.execute("SELECT payload_sha256, sender FROM envelopes WHERE id = ?", (env["id"],)).fetchone()
@@ -446,12 +446,13 @@ class TenantStore(object):
     def status(self, ids, label):
         out = []
         for env_id in ids:
-            row = self.conn.execute("SELECT state, event_id, error, correlated FROM envelopes WHERE id = ? AND "
-                                    "sender = ?", (env_id, label)).fetchone()
+            row = self.conn.execute("SELECT state, event_id, error, correlated, recipient FROM envelopes WHERE id = ? "
+                                    "AND sender = ?", (env_id, label)).fetchone()
             if row is None:
                 out.append({"id": env_id, "state": "unknown"})
                 continue
-            item = {"id": env_id, "state": row[0]}
+            # recipient (relay #9 L1): who the relay delivered to; the sender's own envelope, so nothing new leaks.
+            item = {"id": env_id, "state": row[0], "recipient": row[4]}
             if row[1] is not None:
                 item["event_id"] = row[1]
             if row[2] is not None:
@@ -470,17 +471,17 @@ def valid_ack(item):
     fed as a plain message, `late_reply` only with plain. rejected: an error code and `late_reply`."""
     if not isinstance(item, dict) or any(k not in ACK_FIELDS for k in item):
         return False
-    if not isinstance(item.get("id"), str) or not MESSAGE_RE.match(item["id"]):
+    if not isinstance(item.get("id"), str) or not MESSAGE_RE.fullmatch(item["id"]):
         return False
     if "late_reply" in item and not isinstance(item["late_reply"], bool):
         return False
     if "plain" in item and item["plain"] is not True:
         return False
     if item.get("result") in ("accepted", "duplicate"):
-        if "event_id" in item and not (isinstance(item["event_id"], str) and EVENT_RE.match(item["event_id"])):
+        if "event_id" in item and not (isinstance(item["event_id"], str) and EVENT_RE.fullmatch(item["event_id"])):
             return False
         return "error" not in item and ("late_reply" not in item or "plain" in item)
     if item.get("result") == "rejected":
-        return isinstance(item.get("error"), str) and bool(ERROR_RE.match(item["error"])) \
+        return isinstance(item.get("error"), str) and bool(ERROR_RE.fullmatch(item["error"])) \
             and "event_id" not in item and "plain" not in item
     return False
