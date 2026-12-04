@@ -91,7 +91,9 @@ class Channel(object):
     def __init__(self, home, key_file, argv=None, pythonpath=None):
         self.home, self.key_file = home, key_file
         self.argv = list(argv or [sys.executable, "-m", "synthetics"])
-        self.env = {k: v for k, v in os.environ.items() if k != "SYNTHETICS_SESSION_RUN"}
+        # SYNTHETICS_SESSION_RUN is kept: run inside an employee session, the channel refuses (in_session).
+        self.env = dict(os.environ)
+        self.timeout = 120
         if pythonpath:
             self.env["PYTHONPATH"] = pythonpath
 
@@ -100,9 +102,15 @@ class Channel(object):
         if keyed:
             argv += ["--key-file", self.key_file]
         stdin = "".join(json.dumps(item) + "\n" for item in lines) if lines is not None else None
-        out = subprocess.run(argv, input=stdin, capture_output=True, text=True, env=self.env, timeout=120)
+        try:
+            out = subprocess.run(argv, input=stdin, capture_output=True, text=True, env=self.env,
+                                 timeout=self.timeout)
+        except subprocess.TimeoutExpired:
+            raise ConfigError("channel %s timed out after %ss" % (command, self.timeout))
         rows = []
-        for text in out.stdout.splitlines():
+        # Only "\n" ends a line: the channel writes ensure_ascii=False, so U+2028/U+2029/U+0085 can sit inside a
+        # JSON string, and str.splitlines() would split there.
+        for text in out.stdout.split("\n"):
             if text.strip():
                 rows.append(json.loads(text))
         return out.returncode, rows
@@ -237,7 +245,11 @@ class RelayClient(object):
         """Each home must be the employee its config names (channel identity); a mismatched home is left out."""
         pinned = []
         for home in self.homes:
-            got = home.channel.identity()
+            try:
+                got = home.channel.identity()
+            except ConfigError as exc:
+                self.note(home, "pin_failed", error=str(exc))   # this home only; the others still run
+                continue
             if got != home.employee_id:
                 self.note(home, "pin_mismatch", identity=got)
                 continue
@@ -340,12 +352,15 @@ class RelayClient(object):
             row = rows[0] if rows else {}
             code = (row.get("error") or {}).get("code")
             if row.get("result") == "rejected" and code == "invalid_state" and "question_id" in line:
-                # A late reply: fed again as a plain message; the server closes its row on our ack (§3).
+                # The home won't take it as that question's answer: fed again as a plain message; the server
+                # closes its row on our ack (§3). The channel says late_reply only when the question is closed
+                # and the sender is its recipient; otherwise it is delivered uncorrelated.
+                late = bool((row.get("error") or {}).get("late_reply"))
                 line.pop("question_id")
                 rows = home.channel.inbound([line])
                 row = rows[0] if rows else {}
                 code = (row.get("error") or {}).get("code")
-                self.note(home, "late_reply", envelope=env["id"])
+                self.note(home, "late_reply" if late else "uncorrelated_reply", envelope=env["id"])
             if row.get("result") in ("accepted", "duplicate") and row.get("event_id"):
                 acks.append({"id": env["id"], "result": row["result"], "event_id": row["event_id"]})
                 if env.get("kind") == "question":
