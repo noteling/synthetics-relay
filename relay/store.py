@@ -384,17 +384,29 @@ class TenantStore(object):
                 if not valid_ack(item):
                     results.append({"id": item_id if isinstance(item_id, str) else None, "result": "invalid"})
                     continue
-                row = self.conn.execute("SELECT state, answers_envelope FROM envelopes WHERE id = ? AND recipient = ?",
-                                        (item["id"], label)).fetchone()
+                row = self.conn.execute("SELECT state, answers_envelope, kind FROM envelopes WHERE id = ? AND "
+                                        "recipient = ?", (item["id"], label)).fetchone()
                 if row is None or row[0] == "expired":
                     results.append({"id": item["id"], "result": "unknown"})
                     continue
                 if row[0] in ("acked", "rejected"):
                     results.append({"id": item["id"], "result": "ok"})
                     continue
-                if item["result"] in ("accepted", "duplicate"):
-                    self.conn.execute("UPDATE envelopes SET state = 'acked', body = NULL, done_at = ?, event_id = ? "
-                                      "WHERE id = ?", (format_ts(now), item["event_id"], item["id"]))
+                accepted = item["result"] in ("accepted", "duplicate")
+                if accepted and (row[2] == "hop") != ("event_id" not in item) or (row[2] == "hop" and "plain" in item):
+                    # R4b: a hop is recorded on the asker's question, never an inbox event, so its ack has no
+                    # event_id; every other accepted ack names the recipient's event.
+                    results.append({"id": item["id"], "result": "invalid"})
+                    continue
+                if accepted:
+                    # Vesper R4a L2: `plain` says the asker's home took the reply as a plain message (late or
+                    # uncorrelated), so status must not report it correlated.
+                    plain = bool(item.get("plain"))
+                    self.conn.execute("UPDATE envelopes SET state = 'acked', body = NULL, done_at = ?, event_id = ?, "
+                                      "correlated = CASE WHEN ? AND correlated IS NOT NULL THEN 0 ELSE correlated END, "
+                                      "late_reply = ? WHERE id = ?",
+                                      (format_ts(now), item.get("event_id"), 1 if plain else 0,
+                                       1 if item.get("late_reply") else 0, item["id"]))
                     closes = True
                 else:
                     self.conn.execute("UPDATE envelopes SET state = 'rejected', body = NULL, done_at = ?, error = ?, "
@@ -450,19 +462,25 @@ class TenantStore(object):
         return {"statuses": out}
 
 
-ACK_FIELDS = ("id", "result", "event_id", "error", "late_reply")
+ACK_FIELDS = ("id", "result", "event_id", "error", "late_reply", "plain")
 
 
 def valid_ack(item):
+    """Shape only. accepted/duplicate: event_id (absent for a hop, checked in ack), `plain: true` when the reply was
+    fed as a plain message, `late_reply` only with plain. rejected: an error code and `late_reply`."""
     if not isinstance(item, dict) or any(k not in ACK_FIELDS for k in item):
         return False
     if not isinstance(item.get("id"), str) or not MESSAGE_RE.match(item["id"]):
         return False
     if "late_reply" in item and not isinstance(item["late_reply"], bool):
         return False
+    if "plain" in item and item["plain"] is not True:
+        return False
     if item.get("result") in ("accepted", "duplicate"):
-        return isinstance(item.get("event_id"), str) and bool(EVENT_RE.match(item["event_id"])) \
-            and "error" not in item and "late_reply" not in item
+        if "event_id" in item and not (isinstance(item["event_id"], str) and EVENT_RE.match(item["event_id"])):
+            return False
+        return "error" not in item and ("late_reply" not in item or "plain" in item)
     if item.get("result") == "rejected":
-        return isinstance(item.get("error"), str) and bool(ERROR_RE.match(item["error"])) and "event_id" not in item
+        return isinstance(item.get("error"), str) and bool(ERROR_RE.match(item["error"])) \
+            and "event_id" not in item and "plain" not in item
     return False

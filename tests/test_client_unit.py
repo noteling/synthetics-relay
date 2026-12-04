@@ -31,23 +31,37 @@ class FakeTransport(object):
 
 
 class FakeChannel(object):
-    def __init__(self, employee_id, inbound_rows=None, identity_error=None):
+    FEATURES = {"inbound.provider", "identity", "inbound.level", "hop", "ack.routed_to"}
+
+    def __init__(self, employee_id, inbound_rows=None, identity_error=None, rows=None, features=None):
         self.employee_id, self.inbound_rows, self.identity_error = employee_id, list(inbound_rows or []), identity_error
-        self.fed = []
+        self.fed, self.rows, self.acks = [], list(rows or []), []
+        self.feature_set = self.FEATURES if features is None else set(features)
+
+    def features(self):
+        return set(self.feature_set)
+
+    def uncertain(self):
+        return []
+
+    def claim(self, message_id):
+        row = next(r for r in self.rows if r["message_id"] == message_id)
+        return dict(row, state="claimed")
 
     def identity(self):
         if self.identity_error:
             raise ConfigError(self.identity_error)
         return self.employee_id
 
-    def pending(self):
-        return []
+    def pending(self, limit=50):
+        return list(self.rows)
 
     def inbound(self, items):
         self.fed.extend(items)
         return [self.inbound_rows.pop(0)] if self.inbound_rows else []
 
     def ack(self, items):
+        self.acks.extend(items)
         return [{"result": "recorded"} for _ in items]
 
 
@@ -108,8 +122,10 @@ class ClientUnit(unittest.TestCase):
         report = self.client([Home(A1, channel, "tok")], transport).run_once()
         self.assertEqual(len(channel.fed), 2)
         self.assertNotIn("question_id", channel.fed[1])
-        self.assertEqual(transport.posted("/v1/ack"),
-                         [[{"id": msg_id(3), "result": "accepted", "event_id": "event-" + "e" * 32}]])
+        expected = {"id": msg_id(3), "result": "accepted", "event_id": "event-" + "e" * 32, "plain": True}
+        if late:
+            expected["late_reply"] = True
+        self.assertEqual(transport.posted("/v1/ack"), [[expected]])   # Vesper R4a L2: the server learns it was plain
         return [r["what"] for r in report]
 
     def test_late_reply_label_when_the_channel_says_late(self):
@@ -119,6 +135,78 @@ class ClientUnit(unittest.TestCase):
         whats = self.reply_rejected(late=False)
         self.assertNotIn("late_reply", whats)
         self.assertIn("uncorrelated_reply", whats)
+
+    # -- R4b (c): an envelope for someone other than the pinned home is rejected, never fed ----------------------
+
+    def test_envelope_for_another_employee_is_rejected_not_fed(self):
+        channel = FakeChannel(A1)
+        wrong = envelope(4)
+        wrong["to"] = A3
+        transport = FakeTransport([wrong])
+        report = self.client([Home(A1, channel, "tok")], transport).run_once()
+        self.assertEqual(channel.fed, [])
+        self.assertEqual(transport.posted("/v1/ack"), [[{"id": msg_id(4), "result": "rejected",
+                                                          "error": "wrong_recipient"}]])
+        self.assertIn("wrong_recipient", [r["what"] for r in report])
+
+    # -- R4b alias: a question by alias needs ack.routed_to; before R3 it is failed needs_routed_to ---------------
+
+    def alias_row(self, kind="question"):
+        row = {"v": 1, "message_id": msg_id(5), "kind": kind, "question_id": q_id(5) if kind == "question" else None,
+               "to": "bee", "body": "by alias", "sender": A1, "created_at": "2026-12-03T12:00:00.000000Z",
+               "attempt": 0, "level": "normal"}
+        return row
+
+    def test_alias_question_without_routed_to_feature_is_failed_needs_routed_to(self):
+        channel = FakeChannel(A1, rows=[self.alias_row()], features={"identity", "hop"})
+        transport = FakeTransport()
+        client = self.client([Home(A1, channel, "tok")], transport)
+        client.aliases = {"bee": A2}
+        client.run_once()
+        self.assertEqual(transport.posted("/v1/send"), [])
+        self.assertEqual([(a["outcome"], a.get("retryable"), a.get("detail")) for a in channel.acks],
+                         [("failed", False, {"reason": "needs_routed_to"})])
+
+    def test_alias_message_is_sent_to_the_canonical_id(self):
+        channel = FakeChannel(A1, rows=[self.alias_row(kind="message")], features={"identity"})
+        transport = FakeTransport()
+        client = self.client([Home(A1, channel, "tok")], transport)
+        client.aliases = {"bee": A2}
+        client.run_once()
+        self.assertEqual([env["to"] for env in transport.posted("/v1/send")[0]], [A2])
+
+    # -- R4b: a send that never reached the relay is failed retryable, not uncertain ---------------------------
+
+    def test_refused_connection_is_failed_retryable(self):
+        from relay.client import TransportDown
+
+        class Refused(FakeTransport):
+            def request(self, method, path, token, query="", lines=None):
+                if path == "/v1/send":
+                    raise TransportDown("refused", reached=False)
+                return FakeTransport.request(self, method, path, token, query, lines)
+
+        row = dict(self.alias_row(kind="message"), to=A2)
+        channel = FakeChannel(A1, rows=[row])
+        self.client([Home(A1, channel, "tok")], Refused()).run_once()
+        self.assertEqual([(a["outcome"], a.get("retryable")) for a in channel.acks], [("failed", True)])
+
+    # -- R4b n3: the question hint map is pruned ------------------------------------------------------------------
+
+    def test_question_hints_older_than_the_relay_expiry_are_pruned(self):
+        from datetime import datetime, timezone
+        path = os.path.join(self.dir, "state.json")
+        with open(path, "w") as handle:
+            json.dump({"questions": {A1: {"event-old": {"env": msg_id(6), "at": "2026-11-20T00:00:00Z"},
+                                          "event-legacy": msg_id(7),
+                                          "event-new": {"env": msg_id(8), "at": "2026-12-03T11:00:00Z"}}}}, handle)
+        client = RelayClient("tenant-x", [Home(A1, FakeChannel(A1), "tok")], FakeTransport(), State(path))
+        client.clock = lambda: datetime(2026, 12, 3, 12, 0, tzinfo=timezone.utc)
+        client.run_once()
+        with open(path) as handle:
+            kept = json.load(handle)["questions"][A1]
+        self.assertEqual(sorted(kept), ["event-legacy", "event-new"])   # a legacy entry gets a time, not dropped
+        self.assertEqual(kept["event-legacy"]["env"], msg_id(7))
 
 
 class ChannelFraming(unittest.TestCase):

@@ -112,5 +112,26 @@ class CorrelationTest(RelayCase):
         self.assertEqual(self.reply_seen_by_asker(15)["answers"], q_id(1))
 
 
+    # -- R4b (Vesper R4a L2): a reply the asker's home fed plain is reported uncorrelated -----------------------
+
+    def test_plain_ack_makes_status_uncorrelated_and_closes_the_row(self):
+        self.send_ok(self.t[A2], [env(2, A2, A1, answers=msg_id(1))])
+        self.ack(self.t[A1], [{"id": msg_id(2), "result": "accepted", "event_id": "event-p", "plain": True,
+                               "late_reply": True}])
+        status = self.status(self.t[A2], [msg_id(2)])["statuses"][0]
+        self.assertEqual((status["state"], status["correlated"]), ("acked", False))
+        self.send_ok(self.t[A2], [env(6, A2, A1, answers=msg_id(1), body="again")])
+        self.assertNotIn("answers", self.reply_seen_by_asker(6))
+
+    def test_plain_must_be_true_and_late_reply_needs_plain(self):
+        self.send_ok(self.t[A2], [env(2, A2, A1, answers=msg_id(1))])
+        bad = [{"id": msg_id(2), "result": "accepted", "event_id": "event-p", "plain": False},
+               {"id": msg_id(2), "result": "accepted", "event_id": "event-p", "late_reply": True},
+               {"id": msg_id(2), "result": "rejected", "error": "x", "plain": True}]
+        for item in bad:
+            self.assertEqual(self.ack(self.t[A1], [item])["results"][0]["result"], "invalid", item)
+        self.assertIs(self.status(self.t[A2], [msg_id(2)])["statuses"][0]["correlated"], True)
+
+
 if __name__ == "__main__":
     unittest.main()
