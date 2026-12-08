@@ -6,6 +6,7 @@ import unittest
 
 from relay.app import make_app
 
+from relay.store import Control
 from tests.helpers import A1, A2, A3, RelayCase, bearer, call, env, msg_id
 
 
@@ -183,15 +184,17 @@ class InboxAckStatusTest(RelayCase):
                 with open(path, "rb") as fh:
                     self.assertNotIn(b"MID-CANARY", fh.read(), path)
 
-    def test_tenant_file_is_owner_only_whatever_the_umask(self):
-        """The chmod, not the caller's umask, makes the tenant file 0o600; umask 0 would otherwise give 0o644."""
+    def test_database_file_is_owner_only_whatever_the_umask(self):
+        """The open mode, not the caller's umask, makes relay.sqlite3 0o600; umask 0 would otherwise give 0o644."""
+        fresh = os.path.join(self.data_dir, "fresh")
         old = os.umask(0)
         try:
-            tid = self.control.add_tenant("Umask")
+            control = Control(fresh)
+            control.add_tenant("Umask")
+            control.close()
         finally:
             os.umask(old)
-        path = os.path.join(self.data_dir, "tenants", tid + ".sqlite3")
-        self.assertEqual(stat.S_IMODE(os.stat(path).st_mode), 0o600)
+        self.assertEqual(stat.S_IMODE(os.stat(os.path.join(fresh, "relay.sqlite3")).st_mode), 0o600)
 
     def test_expired_body_leaves_the_wal_too(self):
         held = self.open_store(self.t["tenant"])

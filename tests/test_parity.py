@@ -88,10 +88,13 @@ class PinTest(unittest.TestCase):
 class BehaviourParityTest(RelayCase):
     """The tenancy rules telemetry's tests pin, asserted here for the relay's copy."""
 
-    def test_tenant_ids_and_files(self):
+    def test_tenant_ids_and_rows(self):
         tid = self.control.add_tenant("Alpha")
         self.assertRegex(tid, r"^t_[0-9a-f]{16}$")
-        self.assertTrue(os.path.exists(os.path.join(self.data_dir, "tenants", tid + ".sqlite3")))
+        self.assertEqual([t["id"] for t in self.control.tenants()], [tid])
+        names = os.listdir(self.data_dir)
+        self.assertIn("relay.sqlite3", names)
+        self.assertEqual([n for n in names if not n.startswith("relay.sqlite3")], [])   # no per-tenant files
         self.assertEqual(tenancy.TENANT_ID_RE.pattern, r"^t_[0-9a-f]{16}$")
 
     def test_token_hash_only_revoke_and_disable(self):
