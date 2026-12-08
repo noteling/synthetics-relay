@@ -152,31 +152,34 @@ class OperatorCliTest(unittest.TestCase):
         with self.assertRaises(SystemExit):
             run(self.data, "tenant", "delete", self.tenant, "--confirm", "t_0000000000000000")
         self.assertIn(self.tenant, run(self.data, "tenant", "list"))
-        self.assertTrue(os.path.exists(os.path.join(self.data, "tenants", self.tenant + ".sqlite3")))
+        self.assertEqual(run(self.data, "route", "list", self.tenant).count(A1), 2)
 
-    def test_delete_removes_file_tokens_and_tenant(self):
+    def test_delete_removes_rows_tokens_and_tenant(self):
         self._mail()
         token = run(self.data, "token", "issue", self.tenant, "relay", A1, "--host", "mini").strip()
         other = run(self.data, "tenant", "add", "Beta").strip()
         other_token = run(self.data, "token", "issue", other, "relay", A1, "--host", "mini").strip()
-        base = os.path.join(self.data, "tenants", self.tenant + ".sqlite3")
-        for leftover in (base + "-wal", base + "-shm"):  # SQLite removes these on a clean close; a crash leaves them
-            with open(leftover, "wb") as fh:
-                fh.write(b"leftover " + SECRET_BODY.encode())
+        run(self.data, "route", "add", other, A1, A2)
         out = run(self.data, "tenant", "delete", self.tenant, "--confirm", self.tenant)
         self.assertIn("deleted " + self.tenant, out)
-        for path in (base, base + "-wal", base + "-shm"):
-            self.assertFalse(os.path.exists(path), path)
         self.assertNotIn(self.tenant, run(self.data, "tenant", "list"))
         control = Control(self.data)
         try:
             self.assertIsNone(control.lookup(token))
             self.assertIsNotNone(control.lookup(other_token))
-            self.assertEqual(control.conn.execute("SELECT COUNT(*) FROM tokens WHERE tenant_id = ?",
-                                                  (self.tenant,)).fetchone()[0], 0)
+            for table in ("tokens", "routes", "envelopes", "questions", "counters"):
+                self.assertEqual(control.conn.execute("SELECT COUNT(*) FROM %s WHERE tenant_id = ?" % table,
+                                                      (self.tenant,)).fetchone()[0], 0, table)
+            self.assertEqual(control.routes(other), [(A1, A2)])
         finally:
             control.close()
         self.assertIn(other, run(self.data, "tenant", "list"))
+        # Two bodies were never acked; the row deletes zero them in the file and the checkpoint empties the WAL.
+        base = os.path.join(self.data, "relay.sqlite3")
+        for path in (base, base + "-wal"):
+            if os.path.exists(path):
+                with open(path, "rb") as fh:
+                    self.assertNotIn(SECRET_BODY.encode(), fh.read(), path)
 
     def test_delete_unknown_tenant_refused(self):
         with self.assertRaises(SystemExit):

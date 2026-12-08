@@ -13,7 +13,8 @@ from datetime import datetime, timezone
 from urllib.parse import parse_qs
 
 from . import tenancy
-from .store import MAILBOX_CAP, MESSAGE_RE, Control
+from .core import MAILBOX_CAP, MESSAGE_RE
+from .storage import open_storage
 
 MAX_ENVELOPES = 50
 MAX_BYTES = 512 * 1024
@@ -135,9 +136,9 @@ class RateLimiter(object):
 
 
 class App(object):
-    def __init__(self, data_dir, clock=None, rate_per_s=20.0, burst=20.0, mailbox_cap=MAILBOX_CAP):
+    def __init__(self, data_dir, clock=None, rate_per_s=20.0, burst=20.0, mailbox_cap=MAILBOX_CAP, storage=None):
         self.data_dir = data_dir
-        self.control = Control(data_dir)
+        self.control = storage if storage is not None else open_storage(data_dir)
         self.clock = clock or (lambda: datetime.now(timezone.utc))
         self.limiter = RateLimiter(rate_per_s, burst)
         self.mailbox_cap = mailbox_cap
@@ -163,7 +164,7 @@ class App(object):
         if route is None:
             return 405, {"error": "method not allowed"}, [("Allow", ", ".join(r.method for r in matches))]
         try:
-            scope = tenancy.scope_for(environ, self.control, self.data_dir, route.auth, self.clock())
+            scope = tenancy.scope_for(environ, self.control, route.auth, self.clock())
         except tenancy.AuthError as exc:
             headers = [("WWW-Authenticate", "Bearer")] if exc.status == 401 else []
             return exc.status, {"error": str(exc)}, headers

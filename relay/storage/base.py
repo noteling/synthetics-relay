@@ -1,0 +1,110 @@
+"""The storage interface (P0 r1 §1). The app, the auth path and the operator CLI call only these methods, so a
+company that wants another database writes one class with them and runs tests/test_storage_contract.py against it.
+
+S1 holds today's behaviour (pickup returns every unacked envelope, ack deletes the body, 7-day expiry, 30-day
+purge). Later slices add to this interface: S2 the Postgres backend and ensure_partitions, S3 leased pickup, keep
+body on ack, retention, rate_take and check_clock. The rules that are not SQL (envelope schema, ack shape,
+correlation) live in relay/core.py and are shared by every backend.
+"""
+from __future__ import annotations
+
+
+class SchemaError(RuntimeError):
+    """The database's recorded migrations do not match this code: newer than the code, or a migration changed."""
+
+
+class LegacyLayout(ValueError):
+    """The data directory holds the pre-r1 layout (control.sqlite3, tenants/<id>.sqlite3) and no relay.sqlite3."""
+
+
+class Storage(object):
+    """One relay database. Thread-safe: every thread uses its own connection."""
+
+    backend = None
+
+    # ---- setup ------------------------------------------------------------------------------------
+    def migrate(self, target=None):
+        """Apply the versioned migrations not yet applied, up to target; return the versions applied."""
+        raise NotImplementedError
+
+    def schema_version(self):
+        raise NotImplementedError
+
+    def close(self):
+        """Close this thread's connection."""
+        raise NotImplementedError
+
+    # ---- tenants and tokens (operator CLI + auth path) ---------------------------------------------
+    def add_tenant(self, name):
+        raise NotImplementedError
+
+    def disable_tenant(self, tenant_id):
+        raise NotImplementedError
+
+    def delete_tenant(self, tenant_id):
+        raise NotImplementedError
+
+    def tenants(self):
+        raise NotImplementedError
+
+    def issue_token(self, tenant_id, kind, label, host=None):
+        raise NotImplementedError
+
+    def revoke_token(self, token):
+        raise NotImplementedError
+
+    def tokens(self, tenant_id):
+        raise NotImplementedError
+
+    def lookup(self, token):
+        """Active token -> {token_id, tenant_id, kind, label, host}; None when unknown, revoked or tenant disabled."""
+        raise NotImplementedError
+
+    def touch(self, token_id, at):
+        raise NotImplementedError
+
+    # ---- routes (fail closed: no route, no delivery) ------------------------------------------------
+    def add_route(self, tenant_id, sender, recipient, both=False):
+        raise NotImplementedError
+
+    def remove_route(self, tenant_id, sender, recipient):
+        raise NotImplementedError
+
+    def routes(self, tenant_id):
+        raise NotImplementedError
+
+    # ---- per request -------------------------------------------------------------------------------
+    def tenant(self, tenant_id):
+        """A TenantView for one tenant: ValueError for a malformed id, LookupError for an unknown one. The tenant
+        comes from the bearer token (tenancy.scope_for), never from the request."""
+        raise NotImplementedError
+
+
+class TenantView(object):
+    """One tenant's mail. Every method reads and writes that tenant's rows only."""
+
+    tenant_id = None
+
+    def send(self, lines, label, now, mailbox_cap):
+        raise NotImplementedError
+
+    def inbox(self, label, limit, after_seq, now):
+        raise NotImplementedError
+
+    def ack(self, items, label, now):
+        raise NotImplementedError
+
+    def status(self, ids, label):
+        raise NotImplementedError
+
+    def sweep(self, now):
+        raise NotImplementedError
+
+    def export_metadata(self):
+        raise NotImplementedError
+
+    def counter(self, employee, name):
+        raise NotImplementedError
+
+    def close(self):
+        raise NotImplementedError
