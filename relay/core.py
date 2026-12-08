@@ -1,0 +1,151 @@
+"""Backend-neutral relay rules: the envelope schema, the ack shape, the hop shape and question correlation.
+
+Moved unchanged out of relay/store.py (P0 r1 §1) so every storage backend shares one copy and a company that writes
+its own backend does not re-implement correlation. Nothing here touches a database.
+"""
+from __future__ import annotations
+
+import json
+import re
+from datetime import timedelta
+
+MESSAGE_RE = re.compile(r"^message-[0-9a-f]{32}$")
+QUESTION_RE = re.compile(r"^question-[0-9a-f]{32}$")
+EVENT_RE = re.compile(r"^event-[A-Za-z0-9_-]{1,64}$")
+ERROR_RE = re.compile(r"^[a-z][a-z0-9_]{0,63}$")
+TS_RE = re.compile(r"^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(\.\d{1,6})?Z$")
+KINDS = ("message", "question", "hop")
+LEVELS = ("background", "normal", "urgent")
+# N2: the one hop notice Synthetics' Store._queue_hop builds (question_id, hop, person, since, via).
+HOPS = ("with-manager", "with-person", "answered-pending-relay")
+HOP_FIELDS = ("question_id", "hop", "person", "since", "via")
+MAX_BODY = 64 * 1024
+MAX_TEXT = 200
+EXPIRE_AFTER = timedelta(days=7)
+KEEP_AFTER = timedelta(days=30)
+MAILBOX_CAP = 1000
+
+# The operator's export-metadata reads these columns only: never body, meta (thread, project, hop...) or answers.
+EXPORT_ENVELOPE_COLUMNS = ("id", "sender", "recipient", "kind", "state", "payload_sha256", "created_at", "fetched_at",
+                           "done_at", "event_id", "error", "correlated", "late_reply")
+EXPORT_QUESTION_COLUMNS = ("envelope_id", "asker", "recipient", "question_id", "state", "created_at")
+
+REQUIRED = ("v", "id", "from", "to", "kind", "sent_at", "body")
+OPTIONAL = ("thread", "in_reply_to", "question_id", "answers", "recipient_work_id", "project", "level", "hop")
+ACK_FIELDS = ("id", "result", "event_id", "error", "late_reply", "plain")
+
+
+class Reject(Exception):
+    def __init__(self, error, retry=False):
+        Exception.__init__(self, error)
+        self.error = error
+        self.retry = retry
+
+
+def canonical(env):
+    return json.dumps(env, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+
+
+def validate_envelope(env):
+    """Closed schema, v1. Raises Reject (never retryable)."""
+    if not isinstance(env, dict):
+        raise Reject("not_an_object")
+    for key in env:
+        if key not in REQUIRED and key not in OPTIONAL:
+            raise Reject("unknown_field")
+    for key in REQUIRED:
+        if key not in env:
+            raise Reject("missing_field")
+    if env["v"] != 1 or isinstance(env["v"], bool):
+        raise Reject("bad_version")
+    if not isinstance(env["id"], str) or not MESSAGE_RE.fullmatch(env["id"]):
+        raise Reject("bad_id")
+    if env["kind"] not in KINDS:
+        raise Reject("unsupported_kind")
+    for key in ("from", "to", "body"):
+        if not isinstance(env[key], str):
+            raise Reject("bad_field")
+    if not isinstance(env["sent_at"], str) or not TS_RE.fullmatch(env["sent_at"]):
+        raise Reject("bad_field")
+    for key in ("thread", "in_reply_to", "answers", "recipient_work_id", "project"):
+        if key in env and (not isinstance(env[key], str) or not env[key] or len(env[key]) > MAX_TEXT):
+            raise Reject("bad_field")
+    if "level" in env and env["level"] not in LEVELS:
+        raise Reject("bad_field")
+    if "hop" in env and env["kind"] != "hop":
+        raise Reject("bad_field")
+    if env["kind"] == "hop" and not valid_hop(env.get("hop")):
+        raise Reject("bad_hop")
+    if env["kind"] == "question":
+        if not isinstance(env.get("question_id"), str) or not QUESTION_RE.fullmatch(env["question_id"]):
+            raise Reject("bad_question_id")
+    elif "question_id" in env:
+        raise Reject("bad_field")
+
+
+def valid_hop(hop):
+    """N2: closed shape. question_id and via are question IDs, hop one of HOPS, since a UTC timestamp; person is a
+    short name required for with-person and only for it (null or left out otherwise)."""
+    if not isinstance(hop, dict) or any(k not in HOP_FIELDS for k in hop):
+        return False
+    for key in ("question_id", "via"):
+        if not isinstance(hop.get(key), str) or not QUESTION_RE.fullmatch(hop[key]):
+            return False
+    if hop.get("hop") not in HOPS:
+        return False
+    if not isinstance(hop.get("since"), str) or not TS_RE.fullmatch(hop["since"]):
+        return False
+    person = hop.get("person")
+    if hop["hop"] == "with-person":
+        return isinstance(person, str) and 0 < len(person) <= MAX_TEXT
+    return person is None
+
+
+def correlate(env, question, routed):
+    """F1: (answers, correlated, question envelope). The client's `answers` (or a matching in_reply_to) is only a
+    hint naming the question envelope; the server sets its own recorded question_id when (1) from is the
+    question's recipient, (2) to is its asker, (3) a route recipient -> asker exists, (4) the question is open.
+    Else stripped. N3: when `answers` is present it is the only hint tried, even if it names no question and
+    in_reply_to does; in_reply_to is used only when `answers` is absent. N1: the envelope is kept so the ack
+    closes that question envelope only.
+
+    The backend supplies the two lookups, both already limited to the caller's tenant:
+    question(envelope_id) -> (asker, recipient, question_id, state) or None; routed(sender, recipient) -> bool."""
+    hint = env.get("answers")
+    row = None
+    if hint is not None:
+        row = question(hint)
+    elif env.get("in_reply_to"):
+        hint = env["in_reply_to"]
+        row = question(hint)
+        if row is None:
+            return None, None, None
+    else:
+        return None, None, None
+    if row is None or env["kind"] == "question":
+        return None, 0, None
+    asker, recipient, question_id, state = row
+    if env["from"] == recipient and env["to"] == asker and routed(recipient, asker) and state == "open":
+        return question_id, 1, hint
+    return None, 0, None
+
+
+def valid_ack(item):
+    """Shape only. accepted/duplicate: event_id (absent for a hop, checked in ack), `plain: true` when the reply was
+    fed as a plain message, `late_reply` only with plain. rejected: an error code and `late_reply`."""
+    if not isinstance(item, dict) or any(k not in ACK_FIELDS for k in item):
+        return False
+    if not isinstance(item.get("id"), str) or not MESSAGE_RE.fullmatch(item["id"]):
+        return False
+    if "late_reply" in item and not isinstance(item["late_reply"], bool):
+        return False
+    if "plain" in item and item["plain"] is not True:
+        return False
+    if item.get("result") in ("accepted", "duplicate"):
+        if "event_id" in item and not (isinstance(item["event_id"], str) and EVENT_RE.fullmatch(item["event_id"])):
+            return False
+        return "error" not in item and ("late_reply" not in item or "plain" in item)
+    if item.get("result") == "rejected":
+        return isinstance(item.get("error"), str) and bool(ERROR_RE.fullmatch(item["error"])) \
+            and "event_id" not in item and "plain" not in item
+    return False

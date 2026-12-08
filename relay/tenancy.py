@@ -6,7 +6,9 @@ telemetry/contract.py (format_ts/parse_ts) at the commit in TELEMETRY_PIN. Diffe
   computer, so one host's token can be revoked alone;
 - no viewers, sessions or cookies (the relay has no HTML; visibility belongs to telemetry);
 - token prefix `rly_` instead of `tlm_`;
-- `delete_tenant` without the viewer and session deletes (R2).
+- `delete_tenant` without the viewer and session deletes (R2);
+- P0 r1 S1: one database file for tenants, tokens and all tenants' mail; the backend class (relay/storage/sqlite.py)
+  supplies the schema (_prepare), the tenant rows to delete (_delete_tenant_rows) and the tenant view (tenant).
 The tenant comes only from the bearer token, never from the URL, query or body.
 """
 from __future__ import annotations
@@ -25,14 +27,8 @@ HOST_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
 # Always .fullmatch: re.match with `$` accepts one trailing "\n" (relay #8). The patterns keep telemetry's text.
 TOKEN_KINDS = ("relay",)
 
-CONTROL_SCHEMA = """
-CREATE TABLE IF NOT EXISTS tenants (
-  id TEXT PRIMARY KEY, name TEXT NOT NULL, created_at TEXT NOT NULL, disabled_at TEXT);
-CREATE TABLE IF NOT EXISTS tokens (
-  id TEXT PRIMARY KEY, tenant_id TEXT NOT NULL REFERENCES tenants(id), kind TEXT NOT NULL,
-  source_label TEXT NOT NULL, host TEXT NOT NULL, sha256 TEXT NOT NULL UNIQUE, created_at TEXT NOT NULL,
-  revoked_at TEXT, last_used_at TEXT);
-"""
+DB_FILE = "relay.sqlite3"
+# The tenants and tokens tables are created by migration 1 (relay/storage/sqlite.py), with telemetry's columns.
 
 
 def format_ts(dt):
@@ -62,11 +58,12 @@ class Control(object):
     """Tenants and tokens. Only the auth path and the operator CLI use this."""
 
     def __init__(self, data_dir):
+        """P0 r1 S1: one file, data_dir/relay.sqlite3, for tenants, tokens and every tenant's mail. The backend class
+        (relay/storage/sqlite.py) creates or upgrades its schema in _prepare."""
         self.data_dir = data_dir
-        os.makedirs(os.path.join(data_dir, "tenants"), exist_ok=True)
-        self.path = os.path.join(data_dir, "control.sqlite3")
+        self.path = os.path.join(data_dir, DB_FILE)
         self._local = threading.local()
-        self.conn.executescript(CONTROL_SCHEMA)
+        self._prepare()
 
     @property
     def conn(self):
@@ -83,11 +80,9 @@ class Control(object):
             self._local.conn = None
 
     def add_tenant(self, name):
-        from .store import TenantStore
         tenant_id = "t_" + secrets.token_hex(8)
         self.conn.execute("INSERT INTO tenants (id, name, created_at) VALUES (?, ?, ?)",
                           (tenant_id, name, format_ts(_now())))
-        TenantStore(self.data_dir, tenant_id, create=True).close()
         return tenant_id
 
     def disable_tenant(self, tenant_id):
@@ -111,8 +106,9 @@ class Control(object):
         return token
 
     def delete_tenant(self, tenant_id):
-        """Remove a tenant: its control rows (tokens) and its file (routes, envelopes, questions). Irreversible.
-        Telemetry's version, without its viewers and sessions (the relay has none)."""
+        """Remove a tenant: its tokens, its rows in the tenant tables (routes, envelopes, questions, counters; the
+        backend's _delete_tenant_rows) and the tenant. Irreversible. Telemetry's version, without its viewers and
+        sessions (the relay has none)."""
         if not TENANT_ID_RE.fullmatch(tenant_id or ""):
             raise ValueError("bad tenant id")
         conn = self.conn
@@ -120,18 +116,14 @@ class Control(object):
         try:
             if not conn.execute("SELECT 1 FROM tenants WHERE id = ?", (tenant_id,)).fetchone():
                 raise ValueError("no such tenant")
+            self._delete_tenant_rows(conn, tenant_id)
             conn.execute("DELETE FROM tokens WHERE tenant_id = ?", (tenant_id,))
             conn.execute("DELETE FROM tenants WHERE id = ?", (tenant_id,))
             conn.execute("COMMIT")
         except BaseException:
             conn.execute("ROLLBACK")
             raise
-        base = os.path.join(self.data_dir, "tenants", tenant_id + ".sqlite3")
-        for path in (base, base + "-wal", base + "-shm"):
-            try:
-                os.remove(path)
-            except FileNotFoundError:
-                pass
+        self._forget_bodies()
 
     def revoke_token(self, token):
         self.conn.execute("UPDATE tokens SET revoked_at = ? WHERE sha256 = ? AND revoked_at IS NULL",
@@ -170,7 +162,7 @@ class AuthError(Exception):
 
 
 class TenantScope(object):
-    """Holds the only connection to one tenant's file for one request."""
+    """One request's view of one tenant (the token's), bound to the backend's connection for this thread."""
 
     def __init__(self, store, token):
         self.store = store
@@ -192,9 +184,8 @@ def bearer_token(environ):
     return token or None
 
 
-def scope_for(environ, control, data_dir, need, now=None):
+def scope_for(environ, control, need, now=None):
     """need: 'relay'. 401 = no valid credential, 403 = valid credential of the wrong type."""
-    from .store import TenantStore
     token = bearer_token(environ)
     if token is None:
         raise AuthError(401, "missing bearer token")
@@ -204,7 +195,7 @@ def scope_for(environ, control, data_dir, need, now=None):
     if info["kind"] != need:
         raise AuthError(403, "token type not allowed here")
     try:
-        store = TenantStore(data_dir, info["tenant_id"])
+        store = control.tenant(info["tenant_id"])
     except (LookupError, ValueError):
         raise AuthError(401, "invalid or revoked token")
     return TenantScope(store, info)

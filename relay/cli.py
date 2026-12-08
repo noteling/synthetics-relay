@@ -12,11 +12,15 @@ import sys
 from datetime import datetime, timezone
 from urllib.parse import urlsplit
 
+from .storage import SchemaError
 from .store import Control, TenantStore
 
 
 def _control(args):
-    return Control(args.data)
+    try:
+        return Control(args.data)
+    except (ValueError, SchemaError) as exc:
+        raise SystemExit("%s: %s" % (args.cmd_name, exc))
 
 
 def _with_control(args, fn):
@@ -48,8 +52,13 @@ def cmd_tenant_export(args, out, stdin):
     def known(c):
         if not any(t["id"] == args.tenant for t in c.tenants()):
             raise ValueError("no such tenant")
-    _with_control(args, known)
-    store = TenantStore(args.data, args.tenant)
+    control = _control(args)
+    try:
+        known(control)
+    except ValueError as exc:
+        control.close()
+        raise SystemExit("%s: %s" % (args.cmd_name, exc))
+    store = TenantStore(control, args.tenant)
     try:
         try:
             fd = os.open(args.out, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
@@ -65,7 +74,7 @@ def cmd_tenant_export(args, out, stdin):
             os.unlink(args.out)  # created by this export (O_EXCL): no partial file is left behind
             raise
     finally:
-        store.close()
+        control.close()
     print("exported %d routes, %d envelopes, %d questions to %s"
           % (counts["route"], counts["envelope"], counts["question"], args.out), file=out)
 
@@ -110,13 +119,16 @@ def cmd_route_list(args, out, stdin):
 
 def cmd_sweep(args, out, stdin):
     now = datetime.now(timezone.utc)
-    for t in _with_control(args, lambda c: c.tenants()):
-        store = TenantStore(args.data, t["id"])
-        try:
-            res = store.sweep(now)
-        finally:
-            store.close()
-        print("%s\texpired %d\tpurged %d" % (t["id"], res["expired"], res["purged"]), file=out)
+
+    def sweep_all(c):
+        return [(t["id"], c.tenant(t["id"]).sweep(now)) for t in c.tenants()]
+    for tenant_id, res in _with_control(args, sweep_all):
+        print("%s\texpired %d\tpurged %d" % (tenant_id, res["expired"], res["purged"]), file=out)
+
+
+def cmd_migrate(args, out, stdin):
+    """Opening the single-box file applies the missing migrations; this prints the schema version reached."""
+    print("schema version %d" % _with_control(args, lambda c: c.schema_version()), file=out)
 
 
 def serve_check(public_url, insecure_dev):
@@ -136,7 +148,10 @@ def serve_check(public_url, insecure_dev):
 def cmd_serve(args, out, stdin):
     serve_check(args.public_url or os.environ.get("RELAY_PUBLIC_URL"), args.insecure_dev)
     from .app import make_app
-    app = make_app(args.data)
+    try:
+        app = make_app(args.data)
+    except (ValueError, SchemaError) as exc:
+        raise SystemExit("serve: %s" % exc)
     try:
         try:
             import waitress
@@ -154,7 +169,7 @@ def cmd_serve(args, out, stdin):
 
 def parser():
     p = argparse.ArgumentParser(prog="relay")
-    p.add_argument("--data", required=True, help="data directory (control.sqlite3, tenants/)")
+    p.add_argument("--data", required=True, help="data directory (relay.sqlite3)")
     sub = p.add_subparsers(dest="cmd", required=True)
 
     def add(name, func, *args):
@@ -192,6 +207,8 @@ def parser():
     t = route.add_parser("list"); t.add_argument("tenant"); t.set_defaults(func=cmd_route_list, cmd_name="route list")
 
     t = sub.add_parser("sweep"); t.set_defaults(func=cmd_sweep, cmd_name="sweep")
+    t = sub.add_parser("migrate", help="create or upgrade the database schema (versioned migrations)")
+    t.set_defaults(func=cmd_migrate, cmd_name="migrate")
     t = sub.add_parser("serve"); t.add_argument("--host", default="127.0.0.1"); t.add_argument("--port", type=int,
                                                                                                default=8080)
     t.add_argument("--public-url", help="https URL clients use (or RELAY_PUBLIC_URL)")
