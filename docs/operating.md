@@ -102,6 +102,9 @@ next slice (S3), together with leased pickup and the owner-only purge that sever
 - **Deleting.** Postgres does not overwrite deleted or cleared rows in place. A tenant's deleted rows and the bodies
   cleared on ack or expiry stay in the table files until the space is reused, and in the WAL and backups.
   `secure_delete` has no Postgres equivalent: use encrypted storage if that matters.
+- **Mailbox cap.** On Postgres the per-recipient mailbox cap is a soft cap; it can overshoot by concurrent sends.
+  It is counted in the sending transaction without a lock, so copies sending to one recipient at once can each
+  pass it. S3 decides whether to add an advisory lock per recipient.
 - **Driver.** psycopg 3, installed only for a Postgres relay:
   `pip install --require-hashes -r requirements.txt -r requirements-postgres.txt`.
 - **Tests.** `RELAY_TEST_PG_BIN=/path/to/postgres/bin ./scripts/test.sh` runs the Postgres tests on a private
