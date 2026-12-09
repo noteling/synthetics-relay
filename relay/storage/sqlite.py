@@ -153,6 +153,9 @@ class SqliteStorage(tenancy.Control, Storage):
         applied = self._applied()
         return max(applied) if applied else 0
 
+    def ensure_partitions(self, now):
+        return []  # one file, no partitions
+
     # ---- tenants --------------------------------------------------------------------------------
     def _delete_tenant_rows(self, conn, tenant_id):
         for table in TENANT_TABLES:

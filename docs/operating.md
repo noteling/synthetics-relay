@@ -72,3 +72,41 @@ Disable it first (`tenant disable ID`) so its hosts stop, export its metadata if
 checkpointed after it. `secure_delete` zeroes deleted rows in the database file, including bodies not yet acked;
 copies the filesystem or a backup made earlier are not reached. Use encrypted storage for the data volume if that
 matters.
+
+## Postgres (backend only, P0 r1 S2)
+`relay/storage/postgres.py` is the backend for several relay copies on one database. In this release only the
+library and its tests use it: `serve` and the operator CLI still open `relay.sqlite3`. They move to Postgres in the
+next slice (S3), together with leased pickup and the owner-only purge that several copies need.
+
+- **Database.** A database of its own, never a company business database. Everything is in the schema `relay`.
+  The administrator runs `BOOTSTRAP_SQL` once (in `relay/storage/postgres.py`): roles `relay_owner` and
+  `relay_app`, the database, `CONNECT` for those two only, and the schema owned by `relay_owner`. Passwords are set
+  by the administrator out of band, never in a file in this repository or in a relay copy's environment.
+- **Roles.** `relay_owner` (kept on the server) owns the tables. It alone runs migrations, creates month
+  partitions, does the operator work (tenants, tokens, routes, delete) and the purge part of `sweep`.
+  `relay_app` is the only credential relay copies hold. It has `SELECT, INSERT, UPDATE` on the mail tables,
+  `SELECT` on tenants, tokens and routes, and `UPDATE` of `tokens.last_used_at`. It has no `DELETE` or `TRUNCATE`
+  anywhere, and no rights on a partition read directly. A stolen app login can read and change mail through the
+  relay's tables, but cannot erase history. Its `sweep` expires old mail and reports `purged: 0`.
+- **Tenants.** Every tenant table has Row Level Security. The relay sets `relay.tenant` at the start of every
+  transaction, and `relay_app` sees and writes only that tenant's rows. Every query also names the tenant.
+- **Migrations.** Postgres is never migrated by opening it. The owner runs `migrate` (one transaction per
+  migration, under an advisory lock, so two owners at once apply each migration once). A relay copy refuses a
+  database that is behind its code, newer than it, or whose migration was changed.
+- **Months.** `messages` is partitioned by month of `created_at`. `migrate` and `ensure_partitions(now)` create
+  this month and the next three. Rows outside every month land in the `DEFAULT` partition; making their month
+  later moves them into it (message `seq` kept). The owner runs `ensure_partitions` at least monthly; S3 adds it to
+  the scheduled sweep. A month can later be detached and archived without touching the others.
+- **Bodies** are stored as bytes (`bytea`) with `body_encoding` `utf8-v1`. A row with another encoding is
+  refused, never misread.
+- **Deleting.** Postgres does not overwrite deleted or cleared rows in place. A tenant's deleted rows and the bodies
+  cleared on ack or expiry stay in the table files until the space is reused, and in the WAL and backups.
+  `secure_delete` has no Postgres equivalent: use encrypted storage if that matters.
+- **Mailbox cap.** On Postgres the per-recipient mailbox cap is a soft cap; it can overshoot by concurrent sends.
+  It is counted in the sending transaction without a lock, so copies sending to one recipient at once can each
+  pass it. S3 decides whether to add an advisory lock per recipient.
+- **Driver.** psycopg 3, installed only for a Postgres relay:
+  `pip install --require-hashes -r requirements.txt -r requirements-postgres.txt`.
+- **Tests.** `RELAY_TEST_PG_BIN=/path/to/postgres/bin ./scripts/test.sh` runs the Postgres tests on a private
+  cluster: initdb in a new 0700 directory under `/tmp`, a unix socket in that directory only, removed at exit. It
+  never connects to another Postgres. Without the variable, or without psycopg, those tests skip and say so.

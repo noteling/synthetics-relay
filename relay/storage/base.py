@@ -1,16 +1,18 @@
 """The storage interface (P0 r1 §1). The app, the auth path and the operator CLI call only these methods, so a
-company that wants another database writes one class with them and runs tests/test_storage_contract.py against it.
+company that wants another database writes one class with them and runs the two-tenant cases of
+tests/test_storage_contract.py (TwoTenantsCases) and the session of tests/test_storage_postgres.py (SameOnBothTest)
+against it.
 
-S1 holds today's behaviour (pickup returns every unacked envelope, ack deletes the body, 7-day expiry, 30-day
-purge). Later slices add to this interface: S2 the Postgres backend and ensure_partitions, S3 leased pickup, keep
-body on ack, retention, rate_take and check_clock. The rules that are not SQL (envelope schema, ack shape,
+Both backends (SQLite S1, Postgres S2) hold today's behaviour (pickup returns every unacked envelope, ack deletes the
+body, 7-day expiry, 30-day purge). S3 adds leased pickup, keep body on ack, retention, rate_take and check_clock. The rules that are not SQL (envelope schema, ack shape,
 correlation) live in relay/core.py and are shared by every backend.
 """
 from __future__ import annotations
 
 
 class SchemaError(RuntimeError):
-    """The database's recorded migrations do not match this code: newer than the code, or a migration changed."""
+    """The database's recorded migrations do not match this code (behind, newer or changed), or this login may not
+    change the schema."""
 
 
 class LegacyLayout(ValueError):
@@ -28,6 +30,11 @@ class Storage(object):
         raise NotImplementedError
 
     def schema_version(self):
+        raise NotImplementedError
+
+    def ensure_partitions(self, now):
+        """Create the storage's time partitions for now's month and the next ones; return the names created.
+        Postgres: month partitions of messages (S2). SQLite: none, so nothing to do."""
         raise NotImplementedError
 
     def close(self):

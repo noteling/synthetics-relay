@@ -1,0 +1,15 @@
+# The Postgres backend's driver (P0 r1 S2), only for a relay on Postgres; the SQLite relay needs none of this.
+# pip install --require-hashes -r requirements.txt -r requirements-postgres.txt
+# psycopg 3.2.13 is the newest release with wheels for Python 3.9 as well as 3.12 (the container) and 3.14.
+# Hashes are PyPI's sha256 digests (checked 12-08 against pypi.org/pypi/<name>/<version>/json and the downloaded
+# wheels). psycopg-binary lists the wheels this project builds and tests on: Linux x86_64 and aarch64 for the
+# container's Python 3.12, macOS arm64 for 3.9 and 3.14. Another platform adds its wheel's digest here.
+psycopg==3.2.13 \
+    --hash=sha256:a481374514f2da627157f767a9336705ebefe93ea7a0522a6cbacba165da179a
+psycopg-binary==3.2.13 \
+    --hash=sha256:8f1189dc78553ef4b2e55d9e116fc74870191bc6a9a5f4442412a703c4cc6c3b \
+    --hash=sha256:082579f2ae41bdabe20c82810810f3e290ac2206cccf0cb41cf36b3218f53b3c \
+    --hash=sha256:2d45bc5f4335498d32a26c8f8c0bf9ce8c973c19e78a9ee77c031300fb361300 \
+    --hash=sha256:7561a71d764d6f74d66e8b7d844b0f27fa33de508f65c17b1d56a94c73644776
+typing-extensions==4.16.0 ; python_version < "3.13" \
+    --hash=sha256:481caa481374e813c1b176ada14e97f1f67a4539ce9cfeb3f350d78d6370c2e8

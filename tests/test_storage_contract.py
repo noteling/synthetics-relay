@@ -1,6 +1,6 @@
 """P0 r1 S1: the storage interface on the single-file SQLite backend. Versioned migrations, the pre-r1 layout
 refusal, the file's mode, and two tenants in one file (T-ISO) method by method, below the HTTP layer that
-test_isolation.py covers. S2 runs the tenant cases against Postgres as well."""
+test_isolation.py covers. tests/test_storage_postgres.py runs TwoTenantsCases against Postgres as well."""
 import io
 import json
 import os
@@ -252,18 +252,18 @@ class FileTest(Dir):
         self.assertEqual(os.listdir(self.data), [])
 
 
-class TwoTenantsTest(Dir):
-    """T-ISO: the same employee IDs and the same message ids in two tenants of one file."""
+class TwoTenantsCases(object):
+    """T-ISO: the same employee IDs and the same message ids in two tenants of one database, on every backend.
+    A backend's test class sets self.storage (the operator's storage) and self.views (the storage the request path
+    uses; on Postgres the relay_app login), then calls self.two_tenants(); it also gives q_states."""
 
-    def setUp(self):
-        Dir.setUp(self)
-        self.storage = self.open()
+    def two_tenants(self):
         self.ta = self.storage.add_tenant("Alpha")
         self.tb = self.storage.add_tenant("Beta")
         for t in (self.ta, self.tb):
             self.storage.add_route(t, A1, A2, both=True)
-        self.a = self.storage.tenant(self.ta)
-        self.b = self.storage.tenant(self.tb)
+        self.a = self.views.tenant(self.ta)
+        self.b = self.views.tenant(self.tb)
 
     def test_same_message_id_is_accepted_in_each_tenant(self):
         for view, body in ((self.a, "BODY-A"), (self.b, "BODY-B")):
@@ -325,6 +325,12 @@ class TwoTenantsTest(Dir):
         exported = [i for i in self.b.export_metadata() if i["type"] == "envelope"]
         self.assertEqual([i["id"] for i in exported], [msg_id(2)])
 
+    def test_exported_questions_are_the_tenants_own(self):
+        self.a.send(lines(env(1, A1, A2, kind="question")), A1, T0)
+        self.b.send(lines(env(2, A1, A2, kind="question")), A1, T0)
+        exported = [i for i in self.storage.tenant(self.tb).export_metadata() if i["type"] == "question"]
+        self.assertEqual([(i["envelope_id"], i["question_id"]) for i in exported], [(msg_id(2), q_id(2))])
+
     def test_paging_stays_inside_the_tenant(self):
         for n in range(1, 4):
             self.a.send(lines(env(n, A1, A2)), A1, T0)
@@ -344,10 +350,6 @@ class TwoTenantsTest(Dir):
         self.assertEqual(len(self.b.inbox(A2, 50, 0, T0)["envelopes"]), 1)
         with self.assertRaises(ValueError):
             self.storage.routes(self.ta)
-
-    def q_states(self, tenant_id):
-        return [r[0] for r in self.storage.conn.execute(
-            "SELECT state FROM questions WHERE tenant_id = ? ORDER BY envelope_id", (tenant_id,))]
 
     def test_route_to_an_unknown_tenant_is_refused(self):
         with self.assertRaises(ValueError):
@@ -375,8 +377,28 @@ class TwoTenantsTest(Dir):
         self.b.send(lines(env(1, A1, A2)), A1, T0)
         self.a.ack([{"id": msg_id(1), "result": "accepted", "event_id": "event-q"}], A2, T0)
         later = T0 + timedelta(days=31)
-        self.assertEqual(self.a.sweep(later)["purged"], 1)
+        self.assertEqual(self.storage.tenant(self.ta).sweep(later)["purged"], 1)   # the operator's sweep purges
         self.assertEqual(self.q_states(self.ta), [])
+
+    def test_unknown_tenant_view_is_refused(self):
+        for storage in (self.storage, self.views):
+            with self.assertRaises(LookupError):
+                storage.tenant("t_0000000000000000")
+            with self.assertRaises(ValueError):
+                storage.tenant("t_x")
+
+
+class TwoTenantsTest(TwoTenantsCases, Dir):
+    """The two-tenant cases on the single-file SQLite backend."""
+
+    def setUp(self):
+        Dir.setUp(self)
+        self.storage = self.views = self.open()
+        self.two_tenants()
+
+    def q_states(self, tenant_id):
+        return [r[0] for r in self.storage.conn.execute(
+            "SELECT state FROM questions WHERE tenant_id = ? ORDER BY envelope_id", (tenant_id,))]
 
     def test_deleted_bodies_leave_the_wal_while_another_connection_is_open(self):
         held = self.open()
@@ -389,12 +411,6 @@ class TwoTenantsTest(Dir):
             if os.path.exists(path):
                 with open(path, "rb") as fh:
                     self.assertNotIn(b"DELETE-CANARY-WAL", fh.read(), path)
-
-    def test_unknown_tenant_view_is_refused(self):
-        with self.assertRaises(LookupError):
-            self.storage.tenant("t_0000000000000000")
-        with self.assertRaises(ValueError):
-            self.storage.tenant("t_x")
 
 
 if __name__ == "__main__":
