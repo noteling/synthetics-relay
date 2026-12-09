@@ -190,11 +190,19 @@ class AcceptanceSmokeTest(unittest.TestCase):
             import acceptance
         finally:
             sys.path.pop(0)
-        ok, report = acceptance.run(cluster, pairs=3, messages=90, copies=3, lease_s=3, timeout=180)
+        src = os.environ.get("SYNTHETIC_SRC")
+        ok, report = acceptance.run(cluster, pairs=3, messages=90, copies=3, lease_s=3, timeout=180,
+                                    synthetic_src=src)
         self.assertTrue(ok, json.dumps(report, indent=1, sort_keys=True)[:4000])
         self.assertGreater(report["A1"]["redeliveries"], 0)
         self.assertEqual(report["A1"]["states"], {"delivered": 90})
         self.assertTrue(all(report["A2"]["checks"].values()))
+        sender = report["A2"]["sender"]
+        if src:   # S5: the sender's side of A2 (final failed, one notice, never resent)
+            self.assertTrue(sender["checks"] and all(sender["checks"].values()), sender)
+            self.assertEqual((sender["outbox_state"], sender["notices"]), ("failed", 1), sender)
+        else:
+            self.assertEqual(sender, {"skipped": "no SYNTHETIC_SRC"})
 
 
 if __name__ == "__main__":
