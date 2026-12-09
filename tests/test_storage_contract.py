@@ -190,7 +190,9 @@ class MigrationTest(Dir):
             return {} if len(calls) <= 2 else real()   # the two reads before the lock miss the other's commit
         storage._applied = stale
         self.assertEqual(storage.migrate(), [])
-        self.assertEqual(len(calls), 3)
+        # one read for the check, then per migration one read before the lock (only the first is stale), and for
+        # the first one more under the lock
+        self.assertEqual(len(calls), 2 + len(backend.MIGRATIONS))
 
     def test_migrate_command_prints_the_version(self):
         out = io.StringIO()
@@ -377,7 +379,9 @@ class TwoTenantsCases(object):
         self.b.send(lines(env(1, A1, A2)), A1, T0)
         self.a.ack([{"id": msg_id(1), "result": "accepted", "event_id": "event-q"}], A2, T0)
         later = T0 + timedelta(days=31)
-        self.assertEqual(self.storage.tenant(self.ta).sweep(later)["purged"], 1)   # the operator's sweep purges
+        self.storage.set_retention(self.ta, 30)
+        self.storage.set_retention(self.tb, 30)
+        self.assertEqual(self.storage.tenant(self.ta).sweep(later, purge=True)["purged"], 1)   # the operator purges
         self.assertEqual(self.q_states(self.ta), [])
 
     def test_unknown_tenant_view_is_refused(self):

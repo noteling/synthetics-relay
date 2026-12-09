@@ -224,6 +224,7 @@ class ClientEndToEnd(RelayCase):
         self.assertEqual(len(self.received("b", sent["id"])), 1)
         self.run_hosts("a")                              # fetched but not acked: not delivered yet
         self.assertEqual(self.relay_state("a", sent["id"])["state"], "claimed")
+        self.advance(seconds=60)                         # S3: the relay's 60 s lease on it runs out
         self.run_hosts("b")                              # the inbox lists it again; fed again
         self.assertEqual(len(self.received("b", sent["id"])), 1)
         self.run_hosts("a")
@@ -357,6 +358,7 @@ class ClientEndToEnd(RelayCase):
         report = self.run_hosts("a")
         self.assertIn("hop_held", [r["what"] for r in report["a"]])
         self.assertIsNone(self.syn("question", self.home("a"), id=asked["id"]).get("hop"))
+        self.advance(seconds=60)                         # S3: the held (unacked) hop's lease runs out
         report = self.run_hosts("a")                     # reconciled delivered, then the held hop is recorded
         self.assertIn("hop_recorded", [r["what"] for r in report["a"]])
         self.assertEqual(self.syn("question", self.home("a"), id=asked["id"])["hop"], "with-person")
@@ -423,6 +425,7 @@ class ClientEndToEnd(RelayCase):
         self.clients["a"] = moved
         self.run_hosts("a")                              # fetched, not acked: still uncertain
         self.assertEqual(self.relay_state("a", sent["id"])["state"], "uncertain")
+        self.advance(seconds=60)                         # S3: B's lease on it runs out
         self.run_hosts("b", "a")                         # fed again: a duplicate; then acked
         got = self.received("b", sent["id"])
         self.assertEqual(len(got), 1)

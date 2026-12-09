@@ -58,9 +58,9 @@ inside a line).
 
 **Held hops.** A home takes a hop only from the channel that delivered the question. If the hop arrives while that
 question's delivery is still claimed or uncertain here, `channel hop` says `invalid_state`; the client then
-leaves the hop unacked (`hop_held`) and the relay lists it again next pass, after reconcile. Any other
-`invalid_state` is acked `rejected`. Held hops stay in the 50-envelope inbox page, so many of them at once delay
-newer mail until their questions settle.
+leaves the hop unacked (`hop_held`) and the relay lists it again once its lease (60 s) has run out, after
+reconcile. Any other `invalid_state` is acked `rejected`. A held hop is leased while it waits, so it does not hold
+newer mail back.
 
 **State.** The client keeps `inflight` (sent rows within their lease) and a hint map of inbound question events
 used only to fill a reply's `answers` hint. Hints older than 7 days (the relay's question expiry) are pruned on

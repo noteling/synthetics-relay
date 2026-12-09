@@ -6,7 +6,7 @@ import unittest
 
 from relay.app import make_app
 
-from relay.store import Control
+from relay.storage.sqlite import SqliteStorage
 from tests.helpers import A1, A2, A3, RelayCase, bearer, call, env, msg_id
 
 
@@ -119,7 +119,14 @@ class InboxAckStatusTest(RelayCase):
         super(InboxAckStatusTest, self).setUp()
         self.t = self.tenant("Alpha")
 
-    def test_ack_accepted_deletes_body_and_status_names_recipient_event(self):
+    def purge(self):
+        """S3: bodies leave only with the operator's purge, past the tenant's retention (one day here)."""
+        self.control.set_retention(self.t["tenant"], 1)
+        self.advance(days=2)
+        store = self.open_store(self.t["tenant"])
+        return store.sweep(self.now, purge=True)
+
+    def test_ack_accepted_keeps_body_and_status_names_recipient_event(self):
         self.send_ok(self.t[A1], [env(1, A1, A2, body="secret-body")])
         self.assertEqual(self.status(self.t[A1], [msg_id(1)])["statuses"][0]["state"], "stored")
         self.inbox(self.t[A2])
@@ -130,15 +137,18 @@ class InboxAckStatusTest(RelayCase):
         self.assertEqual((st["state"], st["event_id"]), ("acked", "event-abc"))
         self.assertEqual(st["recipient"], A2)   # relay #9 L1: the sender's own envelope names who it went to
         self.assertEqual(self.inbox(self.t[A2])["envelopes"], [])
+        self.assertEqual(self.body_of(msg_id(1)), "secret-body")   # S3 (P0 r1 §3.2): kept under the retention
+        self.assertEqual(self.purge()["purged"], 1)
+        self.assertIsNone(self.body_of(msg_id(1)))
+        if self.backend != "sqlite":
+            return                                       # zeroing in the file: SQLite only (operating.md)
         store = self.open_store(self.t["tenant"])
-        row = store.conn.execute("SELECT body FROM envelopes WHERE id = ?", (msg_id(1),)).fetchone()
-        self.assertIsNone(row[0])
         for path in (store.path, store.path + "-wal"):
             if os.path.exists(path):
                 with open(path, "rb") as fh:
                     self.assertNotIn(b"secret-body", fh.read(), path)
 
-    def test_acked_body_leaves_the_wal_while_another_connection_is_open(self):
+    def test_purged_body_leaves_the_wal_while_another_connection_is_open(self):
         """Under waitress another request may hold the tenant file open, so closing ours does not clear the WAL."""
         held = self.open_store(self.t["tenant"])
         held.conn.execute("SELECT 1").fetchone()
@@ -146,16 +156,18 @@ class InboxAckStatusTest(RelayCase):
         with open(held.path + "-wal", "rb") as fh:
             self.assertIn(b"wal-secret-body", fh.read())
         self.ack(self.t[A2], [{"id": msg_id(1), "result": "accepted", "event_id": "event-w"}])
+        self.assertEqual(self.purge()["purged"], 1)
         for path in (held.path, held.path + "-wal"):
             if os.path.exists(path):
                 with open(path, "rb") as fh:
                     self.assertNotIn(b"wal-secret-body", fh.read(), path)
 
-    def test_acked_body_is_zeroed_in_a_shared_page(self):
+    def test_purged_body_is_zeroed_in_a_shared_page(self):
         """Bodies of neighbours stay on the same page; the acked one's bytes must not linger in its free space."""
         self.send_ok(self.t[A1], [env(n, A1, A2, body="keep-%d-" % n + "k" * 300) for n in (1, 3)] +
                      [env(2, A1, A2, body="gone-body-" + "g" * 300)])
         self.ack(self.t[A2], [{"id": msg_id(2), "result": "accepted", "event_id": "event-g"}])
+        self.assertEqual(self.purge()["purged"], 1)
         store = self.open_store(self.t["tenant"])
         store.conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
         for path in (store.path, store.path + "-wal"):
@@ -166,7 +178,7 @@ class InboxAckStatusTest(RelayCase):
         with open(store.path, "rb") as fh:
             self.assertIn(b"keep-1-", fh.read())
 
-    def test_acked_body_is_zeroed_in_its_overflow_pages(self):
+    def test_purged_body_is_zeroed_in_its_overflow_pages(self):
         """A body larger than a page spills into overflow pages; freeing them must not leave its bytes behind.
         The canary sits mid-body so it lands in an overflow page, and the file is checkpointed before the ack so
         the body is in the main file, not only the WAL (Vesper's M27 probe, test_d)."""
@@ -177,6 +189,7 @@ class InboxAckStatusTest(RelayCase):
             self.assertIn(b"MID-CANARY", fh.read())
         store.close()
         self.ack(self.t[A2], [{"id": msg_id(1), "result": "accepted", "event_id": "event-o"}])
+        self.assertEqual(self.purge()["purged"], 1)
         store = self.open_store(self.t["tenant"])
         store.conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
         for path in (store.path, store.path + "-wal"):
@@ -189,19 +202,22 @@ class InboxAckStatusTest(RelayCase):
         fresh = os.path.join(self.data_dir, "fresh")
         old = os.umask(0)
         try:
-            control = Control(fresh)
+            control = SqliteStorage(fresh)
             control.add_tenant("Umask")
             control.close()
         finally:
             os.umask(old)
         self.assertEqual(stat.S_IMODE(os.stat(os.path.join(fresh, "relay.sqlite3")).st_mode), 0o600)
 
-    def test_expired_body_leaves_the_wal_too(self):
+    def test_purged_expired_body_leaves_the_wal_too(self):
         held = self.open_store(self.t["tenant"])
         held.conn.execute("SELECT 1").fetchone()
         self.send_ok(self.t[A1], [env(1, A1, A2, body="exp-secret-body")])
         self.advance(days=8)
-        self.status(self.t[A1], [msg_id(1)])
+        self.status(self.t[A1], [msg_id(1)])            # the request path expires it; the body stays (Q3)
+        self.assertEqual(held.conn.execute("SELECT state, body FROM envelopes").fetchone(),
+                         ("expired", "exp-secret-body"))
+        self.assertEqual(self.purge()["purged"], 1)
         for path in (held.path, held.path + "-wal"):
             if os.path.exists(path):
                 with open(path, "rb") as fh:
@@ -213,13 +229,12 @@ class InboxAckStatusTest(RelayCase):
         st = self.status(self.t[A1], [msg_id(1)])["statuses"][0]
         self.assertEqual((st["state"], st["event_id"]), ("acked", "event-old"))
 
-    def test_ack_rejected_records_error_and_deletes_body(self):
+    def test_ack_rejected_records_error_and_keeps_body(self):
         self.send_ok(self.t[A1], [env(1, A1, A2)])
         self.ack(self.t[A2], [{"id": msg_id(1), "result": "rejected", "error": "wrong_recipient"}])
         st = self.status(self.t[A1], [msg_id(1)])["statuses"][0]
         self.assertEqual((st["state"], st["error"]), ("rejected", "wrong_recipient"))
-        store = self.open_store(self.t["tenant"])
-        self.assertIsNone(store.conn.execute("SELECT body FROM envelopes").fetchone()[0])
+        self.assertEqual(self.body_of(msg_id(1)), "hello")
 
     def test_only_the_recipient_can_ack(self):
         self.send_ok(self.t[A1], [env(1, A1, A2)])
@@ -249,14 +264,19 @@ class InboxAckStatusTest(RelayCase):
         self.assertEqual(resp.code, 400)
 
     def test_unacked_mail_is_listed_again_after_a_crash(self):
-        """L1: fetching is never an ack; every poll starts from the oldest unacked envelope."""
+        """L1: fetching is never an ack. S3 (P0 r1 §3.1, §3.4): a pickup leases what it returns for 60 s; once the
+        lease has run out the next poll lists the unacked envelopes again, oldest first."""
         self.send_ok(self.t[A1], [env(n, A1, A2) for n in range(3)])
         first = self.inbox(self.t[A2])["envelopes"]
         self.assertEqual(len(first), 3)
-        # client crashes between inbound and ack; a fresh poll lists all three again
+        # client crashes between inbound and ack; within the lease nothing is handed out twice
+        self.advance(seconds=59)
+        self.assertEqual(self.inbox(self.t[A2])["envelopes"], [])
+        self.advance(seconds=1)
         again = self.inbox(self.t[A2])["envelopes"]
         self.assertEqual([e["id"] for e in again], [e["id"] for e in first])
         self.ack(self.t[A2], [{"id": first[0]["id"], "result": "accepted", "event_id": "event-1"}])
+        self.advance(seconds=60)
         self.assertEqual([e["id"] for e in self.inbox(self.t[A2])["envelopes"]], [msg_id(1), msg_id(2)])
 
     def test_inbox_paging_oldest_first(self):
@@ -281,15 +301,15 @@ class ExpiryTest(RelayCase):
         super(ExpiryTest, self).setUp()
         self.t = self.tenant("Alpha")
 
-    def test_unfetched_mail_expires_after_7_days_and_body_is_deleted(self):
+    def test_unfetched_mail_expires_after_7_days_and_body_is_kept(self):
         self.send_ok(self.t[A1], [env(1, A1, A2, body="old-body")])
         self.advance(days=7, seconds=-1)
         self.assertEqual(self.status(self.t[A1], [msg_id(1)])["statuses"][0]["state"], "stored")
         self.advance(seconds=2)
         self.assertEqual(self.status(self.t[A1], [msg_id(1)])["statuses"][0]["state"], "expired")
         self.assertEqual(self.inbox(self.t[A2])["envelopes"], [])
-        store = self.open_store(self.t["tenant"])
-        self.assertIsNone(store.conn.execute("SELECT body FROM envelopes").fetchone()[0])
+        # S3 (Q3): the undelivered body is part of the record and stays under the tenant's retention
+        self.assertEqual(self.body_of(msg_id(1)), "old-body")
         res = self.ack(self.t[A2], [{"id": msg_id(1), "result": "accepted", "event_id": "event-late"}])
         self.assertEqual(res["results"][0]["result"], "unknown")
 
@@ -299,12 +319,17 @@ class ExpiryTest(RelayCase):
         self.advance(days=7, seconds=1)
         self.assertEqual(self.status(self.t[A1], [msg_id(1)])["statuses"][0]["state"], "expired")
 
-    def test_metadata_kept_30_days_then_purged(self):
+    def test_requests_never_purge_only_the_operator_does_past_retention(self):
+        """S3 (§6, Q9): the request path no longer purges after 30 days; `sweep --purge` deletes done mail once
+        the tenant's retention has passed, and keeps it when none is set."""
         self.send_ok(self.t[A1], [env(1, A1, A2)])
         self.ack(self.t[A2], [{"id": msg_id(1), "result": "accepted", "event_id": "event-1"}])
-        self.advance(days=29)
+        self.advance(days=400)
         self.assertEqual(self.status(self.t[A1], [msg_id(1)])["statuses"][0]["state"], "acked")
-        self.advance(days=1, seconds=1)
+        store = self.open_store(self.t["tenant"])
+        self.assertEqual(store.sweep(self.now, purge=True)["purged"], 0)
+        self.control.set_retention(self.t["tenant"], 30)
+        self.assertEqual(store.sweep(self.now, purge=True)["purged"], 1)
         self.assertEqual(self.status(self.t[A1], [msg_id(1)])["statuses"][0]["state"], "unknown")
 
 
@@ -328,6 +353,7 @@ class AuthTest(RelayCase):
         self.assertEqual(len(self.inbox(other)["envelopes"]), 1)
         self.control.revoke_token(other)
         self.assertEqual(call(self.app, "GET", "/v1/inbox", headers=bearer(other)).code, 401)
+        self.advance(seconds=60)                         # the revoked host's lease runs out
         self.assertEqual(len(self.inbox(self.t[A2])["envelopes"]), 1)
 
     def test_token_shape_and_only_hash_stored(self):
@@ -345,10 +371,13 @@ class AuthTest(RelayCase):
             self.control.add_route(self.t["tenant"], A1, "david")
 
     def test_rate_limit(self):
-        app = make_app(self.data_dir, clock=lambda: self.now, rate_per_s=1.0, burst=2.0)
-        self.addCleanup(app.close)
+        app = self.another_app(clock=lambda: self.now, rate_per_s=1.0, burst=2.0)
         codes = [call(app, "GET", "/v1/inbox", headers=bearer(self.t[A1])).code for _ in range(3)]
         self.assertEqual(codes, [200, 200, 429])
+        # S3 (P0 r1 §4): the bucket is in the database, so a second copy on it sees the same token's level
+        other = self.another_app(clock=lambda: self.now, rate_per_s=1.0, burst=2.0)
+        self.assertEqual(call(other, "GET", "/v1/inbox", headers=bearer(self.t[A1])).code, 429)
+        self.assertEqual(call(other, "GET", "/v1/inbox", headers=bearer(self.t[A2])).code, 200)
 
     def test_unknown_path_and_method(self):
         self.assertEqual(call(self.app, "GET", "/v1/nothing", headers=bearer(self.t[A1])).code, 404)
@@ -356,9 +385,9 @@ class AuthTest(RelayCase):
 
     def test_last_used_is_touched(self):
         self.inbox(self.t[A1])
-        row = self.control.conn.execute("SELECT last_used_at FROM tokens WHERE source_label = ? AND host = ?",
-                                        (A1, "host-" + A1[-4:])).fetchone()
-        self.assertIsNotNone(row[0])
+        used = [t["last_used_at"] for t in self.control.tokens(self.t["tenant"]) if t["label"] == A1]
+        self.assertEqual(len(used), 1)
+        self.assertIsNotNone(used[0])
 
 
 if __name__ == "__main__":

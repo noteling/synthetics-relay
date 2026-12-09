@@ -3,7 +3,8 @@ label, host, timestamp, error code or page cursor ending in a newline was taken 
 EMPLOYEE_RE fix in PR #7, Vesper's review)."""
 import unittest
 
-from relay.store import TenantStore, valid_ack
+from relay.core import valid_ack
+from relay.storage.sqlite import SqliteTenant
 
 from tests.helpers import A1, A2, RelayCase, bearer, call, env, msg_id, q_id
 
@@ -79,9 +80,13 @@ class StrictIdsTest(RelayCase):
 
     def test_tenant_id_with_a_trailing_newline_is_refused(self):
         tid = self.t["tenant"]
-        TenantStore(self.data_dir, tid).close()   # control
+        self.control.tenant(tid)                   # control
         with self.assertRaises(ValueError):
-            TenantStore(self.data_dir, tid + NL)
+            self.control.tenant(tid + NL)
+        if self.backend == "sqlite":
+            SqliteTenant(self.data_dir, tid).close()
+            with self.assertRaises(ValueError):
+                SqliteTenant(self.data_dir, tid + NL)
         with self.assertRaisesRegex(ValueError, "bad tenant id"):
             self.control.delete_tenant(tid + NL)   # refused by the pattern, not by the lookup (mutant F14)
 

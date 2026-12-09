@@ -1,4 +1,9 @@
-"""Operator CLI: `python -m relay --data DIR <command>`. The same image runs `serve`.
+"""Operator CLI: `python -m relay (--data DIR | --pg-conninfo-file FILE) <command>`. The same image runs `serve`.
+
+--data: the single-box SQLite file DIR/relay.sqlite3. --pg-conninfo-file: a file (owner-only, mode 0600) holding one
+libpq connection string for Postgres (P0 r1 S3, d1): the owner login for the operator commands, `migrate` and
+`sweep --purge`; the relay_app login for `serve`. The connection string is never an argument, so it stays out of
+the process list and shell history.
 
 Tokens are printed once at issue and read from stdin at revoke, so they never appear in a process list or shell
 history. Routes are per tenant and fail closed.
@@ -8,18 +13,50 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import stat
 import sys
 from datetime import datetime, timezone
 from urllib.parse import urlsplit
 
 from .storage import SchemaError
-from .store import Control, TenantStore
+from .storage.sqlite import SqliteStorage
 
 
-def _control(args):
+def read_conninfo(path):
+    """The connection string from an owner-only file; refused if group or others may read it, or if it is a
+    symlink."""
     try:
-        return Control(args.data)
-    except (ValueError, SchemaError) as exc:
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    except OSError as exc:
+        raise ValueError("cannot open the conninfo file: %s" % exc.strerror)
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise ValueError("the conninfo file is not a regular file")
+        if st.st_mode & 0o077:
+            raise ValueError("the conninfo file must be mode 0600 (owner only)")
+        with os.fdopen(fd, "r", encoding="utf-8") as fh:
+            fd = None
+            text = fh.read(8192).strip()
+    finally:
+        if fd is not None:
+            os.close(fd)
+    if not text or "\n" in text:
+        raise ValueError("the conninfo file must hold one connection string on one line")
+    return text
+
+
+def open_storage_for(args, migrating=False):
+    if getattr(args, "pg_conninfo_file", None):
+        from .storage.postgres import PostgresStorage
+        return PostgresStorage(read_conninfo(args.pg_conninfo_file), migrating=migrating)
+    return SqliteStorage(args.data)
+
+
+def _control(args, migrating=False):
+    try:
+        return open_storage_for(args, migrating=migrating)
+    except (ValueError, SchemaError, RuntimeError) as exc:
         raise SystemExit("%s: %s" % (args.cmd_name, exc))
 
 
@@ -39,8 +76,22 @@ def cmd_tenant_add(args, out, stdin):
 
 def cmd_tenant_list(args, out, stdin):
     for t in _with_control(args, lambda c: c.tenants()):
-        print("%s\t%s\t%s%s" % (t["id"], t["name"], t["created_at"],
-                                "\tdisabled " + t["disabled_at"] if t["disabled_at"] else ""), file=out)
+        keep = "keep" if t["retention_days"] is None else "%d days" % t["retention_days"]
+        print("%s\t%s\t%s\tretention %s%s" % (t["id"], t["name"], t["created_at"], keep,
+                                              "\tdisabled " + t["disabled_at"] if t["disabled_at"] else ""), file=out)
+
+
+def cmd_tenant_retention(args, out, stdin):
+    """Days a done message is kept before `sweep --purge` may delete it, or `keep` (the default: never)."""
+    if args.days == "keep":
+        days = None
+    else:
+        try:
+            days = int(args.days, 10)
+        except ValueError:
+            raise SystemExit("tenant retention: give a number of days or keep")
+    _with_control(args, lambda c: c.set_retention(args.tenant, days))
+    print("%s\tretention %s" % (args.tenant, "keep" if days is None else "%d days" % days), file=out)
 
 
 def cmd_tenant_disable(args, out, stdin):
@@ -58,7 +109,7 @@ def cmd_tenant_export(args, out, stdin):
     except ValueError as exc:
         control.close()
         raise SystemExit("%s: %s" % (args.cmd_name, exc))
-    store = TenantStore(control, args.tenant)
+    store = control.tenant(args.tenant)
     try:
         try:
             fd = os.open(args.out, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
@@ -118,17 +169,38 @@ def cmd_route_list(args, out, stdin):
 
 
 def cmd_sweep(args, out, stdin):
+    """Expire old undelivered mail on every tenant. --purge (the scheduled owner job, P0 r1 §6, Q9) also deletes done
+    messages past each tenant's retention and, on Postgres, creates the coming month partitions."""
     now = datetime.now(timezone.utc)
 
     def sweep_all(c):
-        return [(t["id"], c.tenant(t["id"]).sweep(now)) for t in c.tenants()]
-    for tenant_id, res in _with_control(args, sweep_all):
+        made = c.ensure_partitions(now) if args.purge else []
+        return made, [(t["id"], c.tenant(t["id"]).sweep(now, purge=args.purge)) for t in c.tenants()]
+    try:
+        made, results = _with_control(args, sweep_all)
+    except (PermissionError, SchemaError) as exc:      # the app login may neither purge nor make partitions
+        raise SystemExit("sweep: %s" % exc)
+    for name in made:
+        print("partition %s created" % name, file=out)
+    for tenant_id, res in results:
         print("%s\texpired %d\tpurged %d" % (tenant_id, res["expired"], res["purged"]), file=out)
 
 
 def cmd_migrate(args, out, stdin):
-    """Opening the single-box file applies the missing migrations; this prints the schema version reached."""
-    print("schema version %d" % _with_control(args, lambda c: c.schema_version()), file=out)
+    """SQLite: opening the file applies the missing migrations. Postgres: the owner applies them here, then makes
+    the month partitions. Prints the schema version reached."""
+    def migrate(c):
+        c.migrate()
+        c.ensure_partitions(datetime.now(timezone.utc))
+        return c.schema_version()
+    control = _control(args, migrating=True)
+    try:
+        version = migrate(control)
+    except (ValueError, SchemaError) as exc:
+        raise SystemExit("%s: %s" % (args.cmd_name, exc))
+    finally:
+        control.close()
+    print("schema version %d" % version, file=out)
 
 
 def serve_check(public_url, insecure_dev):
@@ -147,11 +219,18 @@ def serve_check(public_url, insecure_dev):
 
 def cmd_serve(args, out, stdin):
     serve_check(args.public_url or os.environ.get("RELAY_PUBLIC_URL"), args.insecure_dev)
-    from .app import make_app
+    from .app import MAX_SKEW_S, make_app
+    storage = _control(args)
     try:
-        app = make_app(args.data)
+        app = make_app(args.data, storage=storage, lease_s=args.lease_s)
+        skew = app.skew(force=True)
     except (ValueError, SchemaError) as exc:
+        storage.close()
         raise SystemExit("serve: %s" % exc)
+    if abs(skew) > MAX_SKEW_S:
+        app.close()
+        raise SystemExit("serve: this machine's clock and the database's differ by %.1f seconds (more than %d); "
+                         "sync the clock (NTP) first" % (skew, MAX_SKEW_S))
     try:
         try:
             import waitress
@@ -169,7 +248,9 @@ def cmd_serve(args, out, stdin):
 
 def parser():
     p = argparse.ArgumentParser(prog="relay")
-    p.add_argument("--data", required=True, help="data directory (relay.sqlite3)")
+    where = p.add_mutually_exclusive_group(required=True)
+    where.add_argument("--data", help="data directory (single box: relay.sqlite3)")
+    where.add_argument("--pg-conninfo-file", help="Postgres: file (mode 0600) with one libpq connection string")
     sub = p.add_subparsers(dest="cmd", required=True)
 
     def add(name, func, *args):
@@ -190,6 +271,9 @@ def parser():
     t = tenant.add_parser("delete", help="removes the tenant's file, tokens and routes; irreversible")
     t.add_argument("tenant"); t.add_argument("--confirm", required=True, help="the tenant id again")
     t.set_defaults(func=cmd_tenant_delete, cmd_name="tenant delete")
+    t = tenant.add_parser("retention", help="days a done message is kept before sweep --purge, or keep")
+    t.add_argument("tenant"); t.add_argument("days", help="1-36500, or keep (the default)")
+    t.set_defaults(func=cmd_tenant_retention, cmd_name="tenant retention")
 
     token = sub.add_parser("token").add_subparsers(dest="sub", required=True)
     t = token.add_parser("issue"); t.add_argument("tenant"); t.add_argument("kind", choices=["relay"])
@@ -206,13 +290,16 @@ def parser():
     t.set_defaults(func=cmd_route_remove, cmd_name="route remove")
     t = route.add_parser("list"); t.add_argument("tenant"); t.set_defaults(func=cmd_route_list, cmd_name="route list")
 
-    t = sub.add_parser("sweep"); t.set_defaults(func=cmd_sweep, cmd_name="sweep")
+    t = sub.add_parser("sweep", help="expire old undelivered mail; --purge: the owner's scheduled job")
+    t.add_argument("--purge", action="store_true", help="also delete done messages past each tenant's retention")
+    t.set_defaults(func=cmd_sweep, cmd_name="sweep")
     t = sub.add_parser("migrate", help="create or upgrade the database schema (versioned migrations)")
     t.set_defaults(func=cmd_migrate, cmd_name="migrate")
     t = sub.add_parser("serve"); t.add_argument("--host", default="127.0.0.1"); t.add_argument("--port", type=int,
                                                                                                default=8080)
     t.add_argument("--public-url", help="https URL clients use (or RELAY_PUBLIC_URL)")
     t.add_argument("--insecure-dev", action="store_true", help="plain HTTP; local only")
+    t.add_argument("--lease-s", type=int, default=60, help="seconds a picked-up message stays leased (default 60)")
     t.set_defaults(func=cmd_serve, cmd_name="serve")
     return p
 

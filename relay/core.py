@@ -24,6 +24,43 @@ MAX_TEXT = 200
 EXPIRE_AFTER = timedelta(days=7)
 KEEP_AFTER = timedelta(days=30)
 MAILBOX_CAP = 1000
+# Leased pickup (P0 r1 §3.1, Q2): a picked-up message is not handed out again for this long unless acked.
+LEASE_S = 60
+MAX_LEASE_S = 3600
+# Retention (§6, Q4): days after a message is done before the operator's purge may delete it; None keeps it.
+MAX_RETENTION_DAYS = 36500
+
+
+# d3: the database says leased and delivered (P0 r1 §2); /v1/status keeps the v1 wire names, which clients match.
+WIRE_STATES = {"leased": "fetched", "delivered": "acked"}
+
+
+def wire_state(state):
+    return WIRE_STATES.get(state, state)
+
+
+def check_lease(lease_s):
+    if isinstance(lease_s, bool) or not isinstance(lease_s, int) or not 1 <= lease_s <= MAX_LEASE_S:
+        raise ValueError("lease must be 1-%d seconds" % MAX_LEASE_S)
+    return lease_s
+
+
+def check_retention(days):
+    if days is None:
+        return None
+    if isinstance(days, bool) or not isinstance(days, int) or not 1 <= days <= MAX_RETENTION_DAYS:
+        raise ValueError("retention must be 1-%d days, or keep" % MAX_RETENTION_DAYS)
+    return days
+
+
+def rate_level(level, last, now, rate, burst):
+    """One token-bucket step (as telemetry): -> (new level, wait seconds; 0 = allowed)."""
+    if level is None:
+        level, last = float(burst), now
+    level = min(float(burst), level + max(0.0, (now - last).total_seconds()) * rate)
+    if level < 1.0:
+        return level, max(1, int((1.0 - level) / rate + 0.999))
+    return level - 1.0, 0
 
 # The operator's export-metadata reads these columns only: never body, meta (thread, project, hop...) or answers.
 EXPORT_ENVELOPE_COLUMNS = ("id", "sender", "recipient", "kind", "state", "payload_sha256", "created_at", "fetched_at",
