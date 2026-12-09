@@ -10,7 +10,7 @@ import re
 import unittest
 
 from relay import tenancy
-from relay.store import Control
+from relay.storage.sqlite import SqliteStorage
 
 from tests.helpers import A1, RelayCase
 

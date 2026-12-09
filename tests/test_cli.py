@@ -5,7 +5,7 @@ import tempfile
 import unittest
 
 from relay import cli
-from relay.store import Control
+from relay.storage.sqlite import SqliteStorage
 
 from tests.helpers import A1, A2
 
@@ -37,7 +37,7 @@ class CliTest(unittest.TestCase):
         self.assertIn("%s\t%s" % (A2, A1), routes)
         run(self.data, "route", "remove", tenant, A2, A1)
         self.assertNotIn("%s\t%s" % (A2, A1), run(self.data, "route", "list", tenant))
-        control = Control(self.data)
+        control = SqliteStorage(self.data)
         try:
             self.assertIsNotNone(control.lookup(token))
             run(self.data, "token", "revoke", stdin=token + "\n")

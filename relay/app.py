@@ -6,14 +6,18 @@ Every route needs a `relay` bearer token. The tenant and the employee come only 
 from __future__ import annotations
 
 import json
+import os
 import re
+import secrets
+import socket
 import threading
+import time
 from collections import namedtuple
 from datetime import datetime, timezone
 from urllib.parse import parse_qs
 
 from . import tenancy
-from .core import MAILBOX_CAP, MESSAGE_RE
+from .core import LEASE_S, MAILBOX_CAP, MESSAGE_RE, check_lease
 from .storage import open_storage
 
 MAX_ENVELOPES = 50
@@ -35,7 +39,11 @@ class HTTPError(Exception):
 STATUS = {200: "200 OK", 400: "400 Bad Request", 401: "401 Unauthorized", 403: "403 Forbidden",
           404: "404 Not Found", 405: "405 Method Not Allowed", 411: "411 Length Required",
           413: "413 Payload Too Large", 415: "415 Unsupported Media Type", 429: "429 Too Many Requests",
-          500: "500 Internal Server Error"}
+          500: "500 Internal Server Error", 503: "503 Service Unavailable"}
+
+# P0 r1 §5 (Q6): a copy whose clock is more than this far from the database's stops serving until it is back.
+MAX_SKEW_S = 5.0
+CLOCK_CHECK_EVERY_S = 60.0
 
 
 def _length(environ, limit, what="body"):
@@ -88,7 +96,8 @@ def _inbox(app, scope, environ):
         if not PAGE_RE.fullmatch(q["page"]):
             raise HTTPError(400, "bad page cursor")
         after = int(q["page"][1:])
-    return scope.store.inbox(scope.token["label"], limit, after, app.clock())
+    return scope.store.inbox(scope.token["label"], limit, after, app.clock(), lease_s=app.lease_s,
+                             holder=app.copy_id)
 
 
 def _ack(app, scope, environ):
@@ -116,32 +125,33 @@ ROUTES = [
 ]
 
 
-class RateLimiter(object):
-    """Token bucket per key, on the app clock (as telemetry)."""
-
-    def __init__(self, rate, burst):
-        self.rate, self.burst = float(rate), float(burst)
-        self.buckets = {}
-        self.lock = threading.Lock()
-
-    def take(self, key, now):
-        with self.lock:
-            level, last = self.buckets.get(key, (self.burst, now))
-            level = min(self.burst, level + (now - last).total_seconds() * self.rate)
-            if level < 1.0:
-                self.buckets[key] = (level, now)
-                return max(1, int((1.0 - level) / self.rate + 0.999))
-            self.buckets[key] = (level - 1.0, now)
-            return 0
-
-
 class App(object):
-    def __init__(self, data_dir, clock=None, rate_per_s=20.0, burst=20.0, mailbox_cap=MAILBOX_CAP, storage=None):
+    """One relay copy. Every bit of state is in the storage (P0 r1 §1): several copies on one database share the
+    leases, the rate limit and the mailboxes. clock is the copy's time for the mail rules (tests set a fake one);
+    wall is the real time compared with the database's (§5), checked at most once a minute."""
+
+    def __init__(self, data_dir, clock=None, rate_per_s=20.0, burst=20.0, mailbox_cap=MAILBOX_CAP, storage=None,
+                 lease_s=LEASE_S, copy_id=None, wall=None):
         self.data_dir = data_dir
         self.control = storage if storage is not None else open_storage(data_dir)
         self.clock = clock or (lambda: datetime.now(timezone.utc))
-        self.limiter = RateLimiter(rate_per_s, burst)
+        self.wall = wall or (lambda: datetime.now(timezone.utc))
+        self.rate, self.burst = float(rate_per_s), float(burst)
         self.mailbox_cap = mailbox_cap
+        self.lease_s = check_lease(lease_s)
+        self.copy_id = copy_id or "%s:%d:%s" % (socket.gethostname()[:40], os.getpid(), secrets.token_hex(4))
+        self._clock_lock = threading.Lock()
+        self._clock_checked = None
+        self._skew = 0.0
+
+    def skew(self, force=False):
+        """Seconds between this copy's wall clock and the database's, measured at most once a minute."""
+        with self._clock_lock:
+            mono = time.monotonic()
+            if force or self._clock_checked is None or mono - self._clock_checked >= CLOCK_CHECK_EVERY_S:
+                self._skew = self.control.check_clock(self.wall())
+                self._clock_checked = mono
+            return self._skew
 
     def close(self):
         self.control.close()
@@ -169,8 +179,11 @@ class App(object):
             headers = [("WWW-Authenticate", "Bearer")] if exc.status == 401 else []
             return exc.status, {"error": str(exc)}, headers
         try:
+            if abs(self.skew()) > MAX_SKEW_S:
+                return 503, {"error": "clock skew: this relay copy's clock and the database's differ by more "
+                                      "than %d seconds" % MAX_SKEW_S}, [("Retry-After", "60")]
             now = self.clock()
-            wait = self.limiter.take(scope.token["token_id"], now)
+            wait = self.control.rate_take(scope.token["token_id"], now, self.rate, self.burst)
             if wait:
                 return 429, {"error": "rate limited"}, [("Retry-After", str(wait))]
             self.control.touch(scope.token["token_id"], now)
@@ -182,5 +195,7 @@ class App(object):
             scope.close()
 
 
-def make_app(data_dir, clock=None, rate_per_s=20.0, burst=20.0, mailbox_cap=MAILBOX_CAP):
-    return App(data_dir, clock=clock, rate_per_s=rate_per_s, burst=burst, mailbox_cap=mailbox_cap)
+def make_app(data_dir, clock=None, rate_per_s=20.0, burst=20.0, mailbox_cap=MAILBOX_CAP, storage=None,
+             lease_s=LEASE_S):
+    return App(data_dir, clock=clock, rate_per_s=rate_per_s, burst=burst, mailbox_cap=mailbox_cap, storage=storage,
+               lease_s=lease_s)
