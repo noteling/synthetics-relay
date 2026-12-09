@@ -174,8 +174,34 @@ class MigrationTest(PgDatabase):
         for t in threads:
             t.join()
         self.assertEqual(errors, [])
-        self.assertEqual(sorted(results), [[], [], [], [v for v, _n, _s in backend.MIGRATIONS]])
+        # Each migration is its own transaction under the lock, so owners may split the list between them
+        # (one run saw [[], [], [1], [2]]); what must hold is that every migration is applied exactly once.
+        self.assertEqual(sorted(v for done in results for v in done), [v for v, _n, _s in backend.MIGRATIONS])
         self.assertEqual(len(self.rows()), len(backend.MIGRATIONS))
+
+    def test_an_owner_that_migrates_between_another_owners_migrations_applies_only_the_rest(self):
+        first, second = (backend.PostgresStorage(self.owner_dsn, migrating=True) for _ in range(2))
+        self.addCleanup(first.close)
+        self.addCleanup(second.close)
+        all_versions = [v for v, _n, _s in backend.MIGRATIONS]
+        self.assertGreater(len(all_versions), 1)
+        seconds = []
+
+        real_transaction = first.conn.transaction
+        opened = []
+
+        def transaction(*args, **kwargs):
+            # migrate opens one transaction for the bookkeeping table, then one per migration. Before the first
+            # owner opens the one for migration 2 (migration 1 committed, lock free), the second owner migrates.
+            opened.append(1)
+            if len(opened) == 3:
+                seconds.append(second.migrate(now=T0))
+            return real_transaction(*args, **kwargs)
+        with mock.patch.object(first.conn, "transaction", side_effect=transaction):
+            firsts = first.migrate(now=T0)
+        self.assertEqual(firsts, all_versions[:1])
+        self.assertEqual(seconds, [all_versions[1:]])
+        self.assertEqual(len(self.rows()), len(all_versions))
 
 
 class RolesTest(PgDatabase):
