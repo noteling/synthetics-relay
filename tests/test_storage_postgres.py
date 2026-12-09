@@ -174,7 +174,7 @@ class MigrationTest(PgDatabase):
         for t in threads:
             t.join()
         self.assertEqual(errors, [])
-        self.assertEqual(sorted(results), [[], [], [], [1]])
+        self.assertEqual(sorted(results), [[], [], [], [v for v, _n, _s in backend.MIGRATIONS]])
         self.assertEqual(len(self.rows()), len(backend.MIGRATIONS))
 
 
@@ -264,20 +264,23 @@ class RolesTest(PgDatabase):
     def test_app_sweep_expires_but_only_the_owner_purges(self):
         self.a.ack([{"id": msg_id(1), "result": "accepted", "event_id": "event-1"}], A2, T0)
         later = T0 + timedelta(days=31)
+        self.owner_s.set_retention(self.ta, 30)
         self.assertEqual(self.a.sweep(later), {"expired": 0, "purged": 0})
+        with self.assertRaises(PermissionError):
+            self.a.sweep(later, purge=True)
         self.assertEqual(self.a.status([msg_id(1)], A1)["statuses"][0]["state"], "acked")
-        self.assertEqual(self.owner_s.tenant(self.ta).sweep(later), {"expired": 0, "purged": 1})
+        self.assertEqual(self.owner_s.tenant(self.ta).sweep(later, purge=True), {"expired": 0, "purged": 1})
         self.assertEqual(self.a.status([msg_id(1)], A1)["statuses"][0]["state"], "unknown")
         # the purge also frees the id, as on SQLite where the row was the id
         self.assertEqual(self.a.send(lines(env(1, A1, A2, body="again")), A1, later)["results"][0]["result"],
                          "accepted")
 
-    def test_app_expires_old_mail_and_drops_the_body(self):
+    def test_app_expires_old_mail_and_keeps_the_body(self):
         res = self.a.sweep(T0 + timedelta(days=7, seconds=1))
         self.assertEqual(res["expired"], 1)
         body = self.admin().execute("SELECT body FROM relay.messages WHERE tenant_id = %s AND id = %s",
                                     (self.ta, msg_id(1))).fetchone()[0]
-        self.assertIsNone(body)
+        self.assertIsNotNone(body)                       # S3 (Q3): kept under the tenant's retention
 
     def test_token_path_through_the_app_login(self):
         token = self.owner_s.issue_token(self.ta, "relay", A1, host="mac-1")

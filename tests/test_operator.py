@@ -14,7 +14,7 @@ from datetime import datetime, timezone
 from unittest import mock
 
 from relay import cli
-from relay.store import Control, TenantStore
+from relay.storage.sqlite import SqliteStorage, SqliteTenant
 
 from tests.helpers import A1, A2
 
@@ -58,7 +58,7 @@ class OperatorCliTest(unittest.TestCase):
 
     def _mail(self):
         """Three envelopes: one stored, one acked (body deleted), one question still open."""
-        store = TenantStore(self.data, self.tenant)
+        store = SqliteTenant(self.data, self.tenant)
         try:
             res = store.send([envelope(1), envelope(2),
                               envelope(3, kind="question", question_id="question-%032x" % 9)], A1, NOW)
@@ -86,7 +86,7 @@ class OperatorCliTest(unittest.TestCase):
             self.assertNotIn("body", r)
             self.assertNotIn("meta", r)
         states = {r["id"]: r["state"] for r in envs}
-        self.assertEqual(states["message-%032x" % 2], "acked")
+        self.assertEqual(states["message-%032x" % 2], "delivered")       # export shows the database's names (d3)
         self.assertEqual(states["message-%032x" % 1], "stored")
         self.assertIn({"type": "route", "sender": A1, "recipient": A2},
                       [{k: r[k] for k in ("type", "sender", "recipient")} for r in rows if r["type"] == "route"])
@@ -112,7 +112,7 @@ class OperatorCliTest(unittest.TestCase):
         def broken(store_self):
             yield {"type": "route", "sender": A1, "recipient": A2, "created_at": "x"}
             raise RuntimeError("disk gone")
-        with mock.patch.object(TenantStore, "export_metadata", broken):
+        with mock.patch.object(SqliteTenant, "export_metadata", broken):
             with self.assertRaises(RuntimeError):
                 run(self.data, "tenant", "export-metadata", self.tenant, target)
         self.assertFalse(os.path.exists(target))
@@ -128,8 +128,8 @@ class OperatorCliTest(unittest.TestCase):
 
     def test_export_has_no_body_column(self):
         """The export reads named columns only, and none of them carries text from the body or the free fields."""
-        from relay import store as store_mod
-        cols = set(store_mod.EXPORT_ENVELOPE_COLUMNS)
+        from relay import core
+        cols = set(core.EXPORT_ENVELOPE_COLUMNS)
         self.assertFalse(cols & {"body", "meta", "answers"}, cols)
         self.assertIn("payload_sha256", cols)
 
@@ -163,7 +163,7 @@ class OperatorCliTest(unittest.TestCase):
         out = run(self.data, "tenant", "delete", self.tenant, "--confirm", self.tenant)
         self.assertIn("deleted " + self.tenant, out)
         self.assertNotIn(self.tenant, run(self.data, "tenant", "list"))
-        control = Control(self.data)
+        control = SqliteStorage(self.data)
         try:
             self.assertIsNone(control.lookup(token))
             self.assertIsNotNone(control.lookup(other_token))
@@ -222,7 +222,7 @@ class OperatorCliTest(unittest.TestCase):
         with mock.patch("sys.stderr", io.StringIO()):
             with self.assertRaises(SystemExit):
                 run(self.data, "token", "revoke", token)
-        control = Control(self.data)
+        control = SqliteStorage(self.data)
         try:
             self.assertIsNotNone(control.lookup(token))
         finally:
@@ -268,7 +268,7 @@ class OperatorCliTest(unittest.TestCase):
         class Reached(Exception):
             pass
 
-        def fake_make_app(data):
+        def fake_make_app(data, **kw):
             raise Reached(data)
         with mock.patch.dict(os.environ, {"RELAY_PUBLIC_URL": "https://relay.example"}, clear=False), \
                 mock.patch("relay.app.make_app", fake_make_app):

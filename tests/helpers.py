@@ -7,7 +7,7 @@ import unittest
 from datetime import datetime, timedelta, timezone
 
 from relay.app import make_app
-from relay.store import Control, TenantStore
+from relay.storage.sqlite import SqliteStorage, SqliteTenant
 
 T0 = datetime(2026, 12, 3, 12, 0, 0, tzinfo=timezone.utc)
 
@@ -73,17 +73,39 @@ def env(n, frm, to, kind="message", body="hello", **extra):
 
 
 class RelayCase(unittest.TestCase):
-    """A fresh data dir and app per test; self.now moves the clock."""
+    """A fresh data dir and app per test; self.now moves the clock.
+
+    backend = "postgres" (tests/test_http_postgres.py, P0 r1 S3 d8) runs the same HTTP tests on a fresh database of
+    the private cluster: self.control is the owner login (the operator), the app holds the relay_app login."""
 
     rate = 1000.0
+    backend = "sqlite"
 
     def setUp(self):
         self.now = T0
         self.data_dir = tempfile.mkdtemp(prefix="relay-test-")
         self.addCleanup(shutil.rmtree, self.data_dir, True)
-        self.control = Control(self.data_dir)
+        if self.backend == "postgres":
+            self._postgres()
+            return
+        self.control = SqliteStorage(self.data_dir)
         self.addCleanup(self.control.close)
         self.app = make_app(self.data_dir, clock=lambda: self.now, rate_per_s=self.rate, burst=self.rate)
+        self.addCleanup(self.app.close)
+
+    def _postgres(self):
+        from relay.storage import postgres as pg_backend
+        from tests import pgcluster
+        cluster = pgcluster.require()
+        db = cluster.new_database()
+        self.addCleanup(cluster.drop_database, db)     # runs last: after both logins are closed
+        owner = pg_backend.PostgresStorage(cluster.dsn(db, pg_backend.OWNER_ROLE), migrating=True)
+        self.addCleanup(owner.close)
+        owner.migrate()
+        self.control = owner
+        self._pg_app_dsn = cluster.dsn(db, pg_backend.APP_ROLE)
+        storage = pg_backend.PostgresStorage(self._pg_app_dsn)
+        self.app = make_app(None, clock=lambda: self.now, rate_per_s=self.rate, burst=self.rate, storage=storage)
         self.addCleanup(self.app.close)
 
     def advance(self, **kw):
@@ -98,8 +120,32 @@ class RelayCase(unittest.TestCase):
             self.control.add_route(tenant_id, frm, to)
         return tokens
 
+    def another_app(self, **kw):
+        """A second relay copy on the same database (its own connection), closed at cleanup."""
+        if self.backend == "postgres":
+            from relay.storage import postgres as pg_backend
+            app = make_app(None, storage=pg_backend.PostgresStorage(self._pg_app_dsn), **kw)
+        else:
+            app = make_app(self.data_dir, **kw)
+        self.addCleanup(app.close)
+        return app
+
+    def body_of(self, env_id):
+        """The stored body text of one message (None once purged or empty), read on either backend."""
+        if self.backend == "postgres":
+            row = self.control.conn.execute("SELECT body FROM messages WHERE id = %s", (env_id,)).fetchone()
+            return None if row is None or row[0] is None else bytes(row[0]).decode("utf-8")
+        store = SqliteTenant(self.data_dir, self.control.tenants()[0]["id"])
+        try:
+            row = store.conn.execute("SELECT body FROM envelopes WHERE id = ?", (env_id,)).fetchone()
+        finally:
+            store.close()
+        return None if row is None else row[0]
+
     def open_store(self, tenant_id):
-        store = TenantStore(self.data_dir, tenant_id)
+        if self.backend == "postgres":
+            return self.control.tenant(tenant_id)
+        store = SqliteTenant(self.data_dir, tenant_id)
         self.addCleanup(store.close)
         return store
 
