@@ -219,14 +219,21 @@ def serve_check(public_url, insecure_dev):
 
 def cmd_serve(args, out, stdin):
     serve_check(args.public_url or os.environ.get("RELAY_PUBLIC_URL"), args.insecure_dev)
-    from .app import MAX_SKEW_S, make_app
+    from .app import FAULT_ENV, MAX_SKEW_S, make_app
+    faults = {kind: os.environ[var] for kind, var in FAULT_ENV if os.environ.get(var)}
+    if faults and not args.insecure_dev:
+        raise SystemExit("serve: %s are acceptance-test fault hooks; they run only with --insecure-dev"
+                         % ", ".join(var for kind, var in FAULT_ENV if kind in faults))
     storage = _control(args)
     try:
         app = make_app(args.data, storage=storage, lease_s=args.lease_s)
+        app.faults = faults
         skew = app.skew(force=True)
     except (ValueError, SchemaError) as exc:
         storage.close()
         raise SystemExit("serve: %s" % exc)
+    if faults:
+        print("insecure-dev: fault hooks armed: %s" % ", ".join(sorted(faults)), file=out)
     if abs(skew) > MAX_SKEW_S:
         app.close()
         raise SystemExit("serve: this machine's clock and the database's differ by %.1f seconds (more than %d); "

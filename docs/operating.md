@@ -131,3 +131,29 @@ server.
 - **Tests.** `RELAY_TEST_PG_BIN=/path/to/postgres/bin ./scripts/test.sh` runs the Postgres tests on a private
   cluster: initdb in a new 0700 directory under `/tmp`, a unix socket in that directory only, removed at exit. It
   never connects to another Postgres. Without the variable, or without psycopg, those tests skip and say so.
+
+## Acceptance: several copies, one killed (P0 r1 S4)
+`scripts/acceptance.py` checks the promise of §3.5 (no loss, no duplicates) with real `serve` copies:
+
+    RELAY_TEST_PG_BIN=/path/to/postgres/bin python3 scripts/acceptance.py [--pairs 20] [--messages 2000]
+
+It starts a private cluster like the tests (never another Postgres), 3 `serve --insecure-dev` copies on
+127.0.0.1 with the `relay_app` login, and 20 sender/receiver pairs whose fake homes dedup by message id. Copy 2 is
+SIGKILLed once right after a pickup commits (its response never leaves) and once right after a send batch commits,
+and restarted each time; a sender with no answer sends the same batch again through another copy. Requests go to
+random copies, except that while a kill is armed its kind of request (pickups, then sends) goes to copy 2, and each
+sender holds its last batch until the send kill is armed, so both kills happen at any size.
+
+- **A1 passes** when every message ends `delivered` exactly once, nothing is left stored or leased, each home holds
+  each id once and acked one of them `accepted`, both kills happened, and redeliveries happened, all of envelopes
+  the killed copy held leased when it died; the envelopes whose pickup answer died with the copy reached their
+  home only once that lease ran out. The report counts raw redeliveries (Q5).
+- **A2 passes** when a message to a recipient that never polls expires once (a sweep 8 days on expires 1, the next
+  0), the sender's status says `expired`, the inbox no longer hands it out and a late ack is `unknown`.
+
+It prints a JSON report and `ACCEPTANCE PASS` or `ACCEPTANCE FAIL` (exit 0 only on pass).
+`tests/test_s4_faults.py` runs it at a small size when `RELAY_TEST_PG_BIN` is set.
+
+The kills use two test hooks, `RELAY_TEST_PAUSE_AFTER_PICKUP` and `RELAY_TEST_PAUSE_AFTER_SEND` (each names a
+marker file). `serve` refuses to start with either one set unless `--insecure-dev` is given, and `make_app` never
+reads them. Never set them on a real relay.
