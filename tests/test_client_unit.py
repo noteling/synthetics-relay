@@ -52,9 +52,9 @@ class FakeChannel(object):
     def uncertain(self):
         return list(self.uncertain_rows)
 
-    def reconcile(self, message_id, outcome, receipt=None, routed_to=None):
+    def reconcile(self, message_id, outcome, receipt=None, routed_to=None, final=False, note=None):
         self.reconciles.append({"message_id": message_id, "outcome": outcome, "receipt": receipt,
-                                "routed_to": routed_to})
+                                "routed_to": routed_to, "final": final, "note": note})
         return dict(self.reconcile_result)
 
     def hop(self, items):
