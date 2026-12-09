@@ -41,6 +41,13 @@ STATUS = {200: "200 OK", 400: "400 Bad Request", 401: "401 Unauthorized", 403: "
           413: "413 Payload Too Large", 415: "415 Unsupported Media Type", 429: "429 Too Many Requests",
           500: "500 Internal Server Error", 503: "503 Service Unavailable"}
 
+# P0 r1 §7 (A1): fault hooks for the acceptance harness (scripts/acceptance.py) only. `serve` fills App.faults from
+# these variables (each names a marker file) and refuses them without --insecure-dev; make_app never reads them.
+# A hook fires once per copy: right after the pickup (or send) transaction commits, the copy writes the marker
+# (the ids it just leased or stored, and its pid) and that request waits, so the harness can SIGKILL the copy
+# between the commit and the response.
+FAULT_ENV = (("pickup", "RELAY_TEST_PAUSE_AFTER_PICKUP"), ("send", "RELAY_TEST_PAUSE_AFTER_SEND"))
+
 # P0 r1 §5 (Q6): a copy whose clock is more than this far from the database's stops serving until it is back.
 MAX_SKEW_S = 5.0
 CLOCK_CHECK_EVERY_S = 60.0
@@ -80,7 +87,9 @@ def _query(environ):
 
 def _send(app, scope, environ):
     lines = _ndjson(environ, MAX_ENVELOPES)
-    return scope.store.send(lines, scope.token["label"], app.clock(), app.mailbox_cap)
+    res = scope.store.send(lines, scope.token["label"], app.clock(), app.mailbox_cap)
+    app.fault("send", [r["id"] for r in res["results"] if r.get("result") == "accepted"])
+    return res
 
 
 def _inbox(app, scope, environ):
@@ -96,8 +105,10 @@ def _inbox(app, scope, environ):
         if not PAGE_RE.fullmatch(q["page"]):
             raise HTTPError(400, "bad page cursor")
         after = int(q["page"][1:])
-    return scope.store.inbox(scope.token["label"], limit, after, app.clock(), lease_s=app.lease_s,
-                             holder=app.copy_id)
+    res = scope.store.inbox(scope.token["label"], limit, after, app.clock(), lease_s=app.lease_s,
+                            holder=app.copy_id)
+    app.fault("pickup", [e["id"] for e in res["envelopes"]])
+    return res
 
 
 def _ack(app, scope, environ):
@@ -143,6 +154,25 @@ class App(object):
         self._clock_lock = threading.Lock()
         self._clock_checked = None
         self._skew = 0.0
+        self.faults = {}
+        self.fault_release = threading.Event()
+        self._fault_lock = threading.Lock()
+        self._faults_fired = set()
+
+    def fault(self, kind, ids):
+        """A1 test hook (FAULT_ENV): no-op unless serve set faults[kind] and this request committed some ids."""
+        path = self.faults.get(kind)
+        if not path or not ids:
+            return
+        with self._fault_lock:
+            if kind in self._faults_fired:
+                return
+            self._faults_fired.add(kind)
+        tmp = "%s.%d.tmp" % (path, os.getpid())
+        with open(tmp, "w", encoding="utf-8") as fh:
+            json.dump({"kind": kind, "ids": list(ids), "pid": os.getpid(), "copy_id": self.copy_id}, fh)
+        os.replace(tmp, path)
+        self.fault_release.wait()
 
     def skew(self, force=False):
         """Seconds between this copy's wall clock and the database's, measured at most once a minute."""
