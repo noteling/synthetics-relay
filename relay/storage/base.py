@@ -3,9 +3,11 @@ company that wants another database writes one class with them and runs the two-
 tests/test_storage_contract.py (TwoTenantsCases) and the session of tests/test_storage_postgres.py (SameOnBothTest)
 against it.
 
-Both backends (SQLite S1, Postgres S2) hold today's behaviour (pickup returns every unacked envelope, ack deletes the
-body, 7-day expiry, 30-day purge). S3 adds leased pickup, keep body on ack, retention, rate_take and check_clock. The rules that are not SQL (envelope schema, ack shape,
-correlation) live in relay/core.py and are shared by every backend.
+Both backends (SQLite S1, Postgres S2) follow the S3 rules: leased pickup (a returned envelope is not handed out
+again until its lease ends), the body kept on ack, reject and expiry, expiry once after 7 days, purge only by the
+operator past the tenant's retention, the rate limit and the clock check in the database. States in the database:
+stored, leased, delivered, rejected, expired (core.wire_state gives /v1/status the v1 names). The rules that are not
+SQL (envelope schema, ack shape, correlation) live in relay/core.py and are shared by every backend.
 """
 from __future__ import annotations
 
@@ -39,6 +41,18 @@ class Storage(object):
 
     def close(self):
         """Close this thread's connection."""
+        raise NotImplementedError
+
+    def check_clock(self, local_now):
+        """Seconds local_now is ahead of the database's clock (negative: behind)."""
+        raise NotImplementedError
+
+    def rate_take(self, token_id, now, rate, burst):
+        """One request from token_id: 0 when allowed, else the whole seconds to wait. Shared by every copy."""
+        raise NotImplementedError
+
+    def set_retention(self, tenant_id, days):
+        """Days (1-36500) a done message is kept before the operator's purge, or None to keep it."""
         raise NotImplementedError
 
     # ---- tenants and tokens (operator CLI + auth path) ---------------------------------------------
@@ -95,7 +109,7 @@ class TenantView(object):
     def send(self, lines, label, now, mailbox_cap):
         raise NotImplementedError
 
-    def inbox(self, label, limit, after_seq, now):
+    def inbox(self, label, limit, after_seq, now, lease_s=60, holder=""):
         raise NotImplementedError
 
     def ack(self, items, label, now):
@@ -104,7 +118,8 @@ class TenantView(object):
     def status(self, ids, label):
         raise NotImplementedError
 
-    def sweep(self, now):
+    def sweep(self, now, purge=False):
+        """Expire; with purge (operator only) also delete done rows past the tenant's retention."""
         raise NotImplementedError
 
     def export_metadata(self):

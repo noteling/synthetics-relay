@@ -40,8 +40,8 @@ to run the client end-to-end tests against scratch homes).
 | route | does |
 |---|---|
 | `POST /v1/send` | NDJSON, at most 50 envelopes and 512 KiB. Per line `accepted`, `duplicate` or `rejected` with `error` and `retry` |
-| `GET /v1/inbox?limit=50[&page=<cursor>]` | every unacked envelope to the token's employee, oldest first. Fetching is never an ack; `page` only continues one listing |
-| `POST /v1/ack` | per line `{id, result: accepted\|duplicate\|rejected, event_id?, error?, late_reply?, plain?}`; only the recipient can ack. `event_id` is required on an accepted ack, except for a hop, which has none. `plain: true` says the asker's home fed a reply as a plain message, so `status` reports it uncorrelated. The body is deleted |
+| `GET /v1/inbox?limit=50[&page=<cursor>]` | unacked envelopes to the token's employee, oldest first, each leased to this relay copy for 60 s: a leased one is listed again only once its lease has run out. Fetching is never an ack; `page` only continues one listing |
+| `POST /v1/ack` | per line `{id, result: accepted\|duplicate\|rejected, event_id?, error?, late_reply?, plain?}`; only the recipient can ack. `event_id` is required on an accepted ack, except for a hop, which has none. `plain: true` says the asker's home fed a reply as a plain message, so `status` reports it uncorrelated. The body is kept under the tenant's retention (operating.md) |
 | `GET /v1/status?ids=a,b` | for ids the token's employee sent: `stored\|fetched\|acked\|rejected\|expired\|unknown`, the envelope's `recipient`, the recipient `event_id` once acked, `correlated` for answers |
 
 Envelope (closed schema): `{v: 1, id: message-<32hex>, from, to, kind: message|question|hop, sent_at, body, thread?,

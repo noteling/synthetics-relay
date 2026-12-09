@@ -29,7 +29,7 @@ import hashlib
 import json
 import secrets
 import threading
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 
 from .. import core, tenancy
 from ..core import Reject, canonical, correlate, valid_ack, validate_envelope
@@ -49,6 +49,9 @@ BODY_ENCODING = "utf8-v1"
 PARTITIONS_AHEAD = 3
 # pg_advisory_xact_lock key for migrate and ensure_partitions: copies and operators doing either at once take turns.
 LOCK_KEY = 0x72656C6179  # "relay"
+# pg_advisory_xact_lock(int4, int4) class for the per-(tenant, recipient) send lock (d7). The two-key form has its
+# own key space, apart from LOCK_KEY's one-bigint form.
+RECIPIENT_LOCK_CLASS = 0x72656C  # "rel"
 
 # Run once per database by its administrator (a superuser or a role with CREATEROLE and CREATEDB). Passwords are set
 # by the administrator out of band (ALTER ROLE ... PASSWORD), never in this file or a relay copy's environment.
@@ -109,6 +112,20 @@ MIGRATIONS = (
         "GRANT SELECT ON tenants, tokens, routes TO relay_app",
         "GRANT UPDATE (last_used_at) ON tokens TO relay_app",
         "GRANT SELECT, INSERT, UPDATE ON message_ids, messages, questions, counters TO relay_app",
+    )),
+    (2, "S3: leases, retention, rate buckets; relay_app rights on rate_buckets", (
+        "ALTER TABLE messages ADD COLUMN lease_until timestamptz",
+        "ALTER TABLE messages ADD COLUMN lease_holder text",
+        "ALTER TABLE messages ADD COLUMN attempts integer NOT NULL DEFAULT 0",
+        "ALTER TABLE messages DROP CONSTRAINT messages_state_check",
+        "UPDATE messages SET state = 'leased' WHERE state = 'fetched'",
+        "UPDATE messages SET state = 'delivered' WHERE state = 'acked'",
+        "ALTER TABLE messages ADD CONSTRAINT messages_state_check "
+        "CHECK (state IN ('stored', 'leased', 'delivered', 'rejected', 'expired'))",
+        "ALTER TABLE tenants ADD COLUMN retention_days integer CHECK (retention_days > 0)",
+        "CREATE TABLE rate_buckets (token_id text PRIMARY KEY, level double precision NOT NULL, "
+        "updated_at timestamptz NOT NULL)",
+        "GRANT SELECT, INSERT, UPDATE ON rate_buckets TO relay_app",
     )),
 )
 
@@ -317,8 +334,33 @@ class PostgresStorage(Storage):
             conn.execute("DELETE FROM tenants WHERE id = %s", (tenant_id,))
 
     def tenants(self):
-        return [{"id": r[0], "name": r[1], "created_at": _ts(r[2]), "disabled_at": _ts(r[3])} for r in
-                self.conn.execute("SELECT id, name, created_at, disabled_at FROM tenants ORDER BY created_at, id")]
+        return [{"id": r[0], "name": r[1], "created_at": _ts(r[2]), "disabled_at": _ts(r[3]), "retention_days": r[4]}
+                for r in self.conn.execute("SELECT id, name, created_at, disabled_at, retention_days FROM tenants "
+                                           "ORDER BY created_at, id")]
+
+    def set_retention(self, tenant_id, days):
+        """Owner only: relay_app has no UPDATE on tenants."""
+        days = core.check_retention(days)
+        self._known_tenant(tenant_id)
+        self.conn.execute("UPDATE tenants SET retention_days = %s WHERE id = %s", (days, tenant_id))
+
+    def check_clock(self, local_now):
+        """Seconds this copy's clock is ahead of the database's (negative: behind). serve refuses > 5 s (Q6)."""
+        db_now = self.conn.execute("SELECT now()").fetchone()[0]
+        return (local_now - db_now).total_seconds()
+
+    def rate_take(self, token_id, now, rate, burst):
+        """Token bucket per token in rate_buckets; the row lock makes copies take turns (P0 r1 §4)."""
+        conn = self.conn
+        with conn.transaction():
+            conn.execute("INSERT INTO rate_buckets (token_id, level, updated_at) VALUES (%s, %s, %s) "
+                         "ON CONFLICT (token_id) DO NOTHING", (token_id, float(burst), now))
+            level, last = conn.execute("SELECT level, updated_at FROM rate_buckets WHERE token_id = %s FOR UPDATE",
+                                       (token_id,)).fetchone()
+            level, wait = core.rate_level(level, last, now, float(rate), float(burst))
+            conn.execute("UPDATE rate_buckets SET level = %s, updated_at = %s WHERE token_id = %s",
+                         (level, now, token_id))
+        return wait
 
     def issue_token(self, tenant_id, kind, label, host=None):
         if kind not in TOKEN_KINDS:
@@ -424,38 +466,41 @@ class PostgresTenant(TenantView):
                      "ON CONFLICT (tenant_id, employee, name) DO UPDATE SET n = counters.n + 1",
                      (self.tenant_id, employee, name))
 
-    # ---- expiry -------------------------------------------------------------------------------
-    def sweep(self, now):
-        """Expire unacked mail older than 7 days (body removed). The purge of metadata 30 days after it was done
-        deletes rows, so only the owner does it; relay_app's sweep reports purged 0."""
+    # ---- expiry and purge -------------------------------------------------------------------------
+    def sweep(self, now, purge=False):
+        """Expire unacked mail older than 7 days, once (body kept, Q3); any copy may. With purge (the owner's
+        `relay sweep --purge` only, Q9): delete done rows older than the tenant's retention and their message_ids.
+        relay_app has no DELETE, so its purge is refused before anything runs."""
         t = self.tenant_id
-        expire_before = now - core.EXPIRE_AFTER
-        purge_before = now - core.KEEP_AFTER
-        owner = self.storage.is_owner
+        if purge and not self.storage.is_owner:
+            raise PermissionError("only the owner login purges (relay sweep --purge)")
         purged = 0
         with self._tx() as conn:
             expired = conn.execute(
-                "UPDATE messages SET state = 'expired', body = NULL, done_at = %s "
-                "WHERE tenant_id = %s AND state IN ('stored', 'fetched') AND created_at <= %s",
-                (now, t, expire_before)).rowcount
+                "UPDATE messages SET state = 'expired', done_at = %s "
+                "WHERE tenant_id = %s AND state IN ('stored', 'leased') AND created_at <= %s",
+                (now, t, now - core.EXPIRE_AFTER)).rowcount
             conn.execute("UPDATE questions SET state = 'expired' WHERE tenant_id = %s AND state = 'open' "
-                         "AND created_at <= %s", (t, purge_before))
-            if owner:
-                gone = [r[0] for r in conn.execute(
-                    "DELETE FROM messages WHERE tenant_id = %s AND done_at IS NOT NULL AND done_at <= %s RETURNING id",
-                    (t, purge_before))]
-                purged = len(gone)
-                if gone:
-                    conn.execute("DELETE FROM message_ids WHERE tenant_id = %s AND id = ANY(%s)", (t, gone))
-                conn.execute("DELETE FROM questions WHERE tenant_id = %s AND created_at <= %s AND NOT EXISTS "
-                             "(SELECT 1 FROM messages m WHERE m.tenant_id = questions.tenant_id "
-                             "AND m.id = questions.envelope_id)", (t, purge_before))
+                         "AND created_at <= %s", (t, now - core.KEEP_AFTER))
+            if purge:
+                days = conn.execute("SELECT retention_days FROM tenants WHERE id = %s", (t,)).fetchone()[0]
+                if days is not None:
+                    gone = [r[0] for r in conn.execute(
+                        "DELETE FROM messages WHERE tenant_id = %s AND state IN ('delivered', 'rejected', 'expired') "
+                        "AND done_at <= %s RETURNING id", (t, now - timedelta(days=days)))]
+                    purged = len(gone)
+                    if gone:
+                        conn.execute("DELETE FROM message_ids WHERE tenant_id = %s AND id = ANY(%s)", (t, gone))
+                    conn.execute("DELETE FROM questions WHERE tenant_id = %s AND NOT EXISTS "
+                                 "(SELECT 1 FROM messages m WHERE m.tenant_id = questions.tenant_id "
+                                 "AND m.id = questions.envelope_id)", (t,))
         return {"expired": expired, "purged": purged}
 
     # ---- send ---------------------------------------------------------------------------------
     def send(self, lines, label, now, mailbox_cap=core.MAILBOX_CAP):
         results = []
         with self._tx() as conn:
+            self._lock_recipients(conn, _recipients(lines))
             for text in lines:
                 if not text.strip():
                     continue
@@ -472,6 +517,14 @@ class PostgresTenant(TenantView):
                         self._count(conn, label, "id_conflict")
                     results.append({"id": env_id, "result": "rejected", "error": exc.error, "retry": exc.retry})
         return {"results": results}
+
+    def _lock_recipients(self, conn, recipients):
+        """d7: hold a transaction lock per (tenant, recipient) of the batch, in sorted order (two batches naming the
+        same recipients cannot deadlock), so the mailbox count and the insert are one step across copies and the
+        cap is exact. Released at commit or rollback."""
+        for recipient in sorted(set(recipients)):
+            conn.execute("SELECT pg_advisory_xact_lock(%s, hashtext(%s))",
+                         (RECIPIENT_LOCK_CLASS, self.tenant_id + "/" + recipient))
 
     def _routed(self, conn, sender, recipient):
         return conn.execute("SELECT 1 FROM routes WHERE tenant_id = %s AND sender = %s AND recipient = %s",
@@ -499,7 +552,7 @@ class PostgresTenant(TenantView):
         if not self._routed(conn, label, env["to"]):
             raise Reject("not_routed")
         waiting = conn.execute("SELECT count(*) FROM messages WHERE tenant_id = %s AND recipient = %s AND state IN "
-                               "('stored', 'fetched')", (t, env["to"])).fetchone()[0]
+                               "('stored', 'leased')", (t, env["to"])).fetchone()[0]
         if waiting >= mailbox_cap:
             raise Reject("mailbox_full", retry=True)
         # Claim the id first. Another copy sending the same id at once waits here for that transaction, then
@@ -533,16 +586,21 @@ class PostgresTenant(TenantView):
         raise Reject("id_conflict")
 
     # ---- inbox --------------------------------------------------------------------------------
-    def inbox(self, label, limit, after_seq, now):
-        """All unacked envelopes for this employee, oldest first. Fetching is never an ack (L1)."""
+    def inbox(self, label, limit, after_seq, now, lease_s=core.LEASE_S, holder=""):
+        """Leased pickup (P0 r1 §3.1): stored envelopes and fetched ones whose lease has run out, oldest first,
+        FOR UPDATE SKIP LOCKED so two copies picking up for one employee at once get different rows; each returned
+        one is leased to holder for lease_s seconds. Fetching is never an ack (L1)."""
+        core.check_lease(lease_s)
         t = self.tenant_id
         with self._tx() as conn:
             rows = conn.execute(
                 "SELECT seq, id, meta, body, body_encoding, answers, created_at FROM messages WHERE tenant_id = %s "
-                "AND recipient = %s AND state IN ('stored', 'fetched') AND seq > %s ORDER BY seq LIMIT %s",
-                (t, label, after_seq, limit + 1)).fetchall()
+                "AND recipient = %s AND (state = 'stored' OR (state = 'leased' AND (lease_until IS NULL OR "
+                "lease_until <= %s))) AND seq > %s ORDER BY seq LIMIT %s FOR UPDATE SKIP LOCKED",
+                (t, label, now, after_seq, limit + 1)).fetchall()
             page, more = rows[:limit], len(rows) > limit
             out = []
+            until = now + timedelta(seconds=lease_s)
             for seq, env_id, meta, body, encoding, answers, created_at in page:
                 if encoding != BODY_ENCODING:
                     raise SchemaError("message %s has body encoding %r, which this relay cannot read" % (env_id,
@@ -552,9 +610,10 @@ class PostgresTenant(TenantView):
                 if answers is not None:
                     env["answers"] = answers
                 out.append(env)
-                conn.execute("UPDATE messages SET state = 'fetched', fetched_at = COALESCE(fetched_at, %s) "
-                             "WHERE tenant_id = %s AND created_at = %s AND id = %s AND state = 'stored'",
-                             (now, t, created_at, env_id))
+                conn.execute("UPDATE messages SET state = 'leased', fetched_at = COALESCE(fetched_at, %s), "
+                             "lease_until = %s, lease_holder = %s, attempts = attempts + 1 "
+                             "WHERE tenant_id = %s AND created_at = %s AND id = %s", (now, until, holder, t,
+                                                                                       created_at, env_id))
         return {"envelopes": out, "next_page": ("p%d" % page[-1][0]) if more else None}
 
     # ---- ack ----------------------------------------------------------------------------------
@@ -572,7 +631,7 @@ class PostgresTenant(TenantView):
                 if row is None or row[0] == "expired":
                     results.append({"id": item["id"], "result": "unknown"})
                     continue
-                if row[0] in ("acked", "rejected"):
+                if row[0] in ("delivered", "rejected"):
                     results.append({"id": item["id"], "result": "ok"})
                     continue
                 accepted = item["result"] in ("accepted", "duplicate")
@@ -583,13 +642,13 @@ class PostgresTenant(TenantView):
                 key = (t, row[3], item["id"])
                 if accepted:
                     plain = bool(item.get("plain"))
-                    conn.execute("UPDATE messages SET state = 'acked', body = NULL, done_at = %s, event_id = %s, "
+                    conn.execute("UPDATE messages SET state = 'delivered', done_at = %s, event_id = %s, "
                                  "correlated = CASE WHEN %s AND correlated IS NOT NULL THEN 0 ELSE correlated END, "
                                  "late_reply = %s WHERE tenant_id = %s AND created_at = %s AND id = %s",
                                  (now, item.get("event_id"), plain, 1 if item.get("late_reply") else 0) + key)
                     closes = True
                 else:
-                    conn.execute("UPDATE messages SET state = 'rejected', body = NULL, done_at = %s, error = %s, "
+                    conn.execute("UPDATE messages SET state = 'rejected', done_at = %s, error = %s, "
                                  "late_reply = %s WHERE tenant_id = %s AND created_at = %s AND id = %s",
                                  (now, item["error"], 1 if item.get("late_reply") else 0) + key)
                     closes = bool(item.get("late_reply"))
@@ -634,7 +693,7 @@ class PostgresTenant(TenantView):
                 if row is None:
                     out.append({"id": env_id, "state": "unknown"})
                     continue
-                item = {"id": env_id, "state": row[0], "recipient": row[4]}
+                item = {"id": env_id, "state": core.wire_state(row[0]), "recipient": row[4]}
                 if row[1] is not None:
                     item["event_id"] = row[1]
                 if row[2] is not None:
@@ -643,6 +702,19 @@ class PostgresTenant(TenantView):
                     item["correlated"] = bool(row[3])
                 out.append(item)
         return {"statuses": out}
+
+
+def _recipients(lines):
+    """The `to` of every line that parses as an envelope (the lines are validated one by one later)."""
+    out = []
+    for text in lines:
+        try:
+            env = json.loads(text)
+        except ValueError:
+            continue
+        if isinstance(env, dict) and isinstance(env.get("to"), str):
+            out.append(env["to"])
+    return out
 
 
 class _TenantTx(object):

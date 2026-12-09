@@ -573,7 +573,7 @@ class RelayClient(object):
             try:
                 self.transport.request("POST", "/v1/ack", home.token, lines=acks)
             except TransportDown:
-                pass   # the inbox lists them again; feeding again is a duplicate (a)
+                pass   # the inbox lists them again once their lease ends; feeding again is a duplicate (a)
 
     def inbound_hop(self, home, env, features):
         """A hop notice goes to `channel hop` (contract §4.1), never into the inbox. Returns the relay ack, or None
@@ -598,7 +598,7 @@ class RelayClient(object):
         if code == "invalid_state" and self.question_unsettled(home, hop.get("question_id")):
             # Vesper's #187 note: the home takes a hop only from the channel that delivered the question, and
             # that delivery is still claimed or uncertain here. Hold it (no ack) until it is settled; the relay
-            # inbox lists it again next pass.
+            # inbox lists it again once its lease (60 s) has run out.
             self.note(home, "hop_held", envelope=env["id"])
             return None
         self.note(home, "hop_rejected", envelope=env["id"], error=code)

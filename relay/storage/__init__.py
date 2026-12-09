@@ -1,5 +1,5 @@
 """Relay storage backends (P0 r1 §1): the single-file SQLite backend (open_storage, used by serve and the CLI) and
-the Postgres backend (relay/storage/postgres.py, S2; serve and the CLI move to it in S3)."""
+the Postgres backend (relay/storage/postgres.py, S2; serve and the CLI open it with --pg-conninfo-file, S3)."""
 from __future__ import annotations
 
 from .base import LegacyLayout, SchemaError, Storage, TenantView
