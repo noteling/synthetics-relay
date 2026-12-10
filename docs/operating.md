@@ -151,8 +151,8 @@ original order with its states (`fetched` becomes `leased` and is handed out aga
 becomes `delivered`), bodies of mail not yet delivered, questions (answers keep correlating) and counters. Each
 tenant is copied in one transaction. A tenant already in the target is refused unless `--resume`, which copies only
 the rows still missing (use it after an interrupted run). `--tenant ID` copies one. The legacy directory is only
-read, never written (each file is opened read-only and immutable), and `--data` may not name it. Keep it until the
-new relay has run for a while, then delete it like a backup holding message text.
+read, never written (each file is opened read-only and immutable), and `--data` may not name it or a directory
+inside it. Keep it until the new relay has run for a while, then delete it like a backup holding message text.
 
 ## Backups and exports
 - The database holds message bodies, delivered ones included, until the tenant's retention purges them. A backup
