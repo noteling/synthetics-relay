@@ -401,6 +401,116 @@ def cmd_project_list(args, out, stdin):
             ps.close()
 
 
+# ---- the company log, the owner's side (storage P4b1, rulings b1-b3) -------------------------------------------
+# The tenant's reserved project `company` (people, delegations, policies). Every token of the tenant reads it; a token
+# writes it only as a session (its run, the company write grant). The owner's writes are these commands, author
+# operator:<by>. A root delegation is verified on the host holding its human events (`synthetics authority delegate
+# ... --export FILE`) and appended here with `company append-root FILE`; its verified_on is the owner's assertion and
+# is not re-verified here.
+def _owner_company(args, create=False):
+    service, conninfo = _engine(args)
+
+    def known(c):
+        return any(t["id"] == args.tenant for t in c.tenants())
+    if not _with_control(args, known):
+        raise SystemExit("%s: no such tenant" % args.cmd_name)
+    try:
+        return service, service.open_company(conninfo, args.tenant, create=create)
+    except service.pg.SchemaError as exc:
+        raise SystemExit("%s: %s" % (args.cmd_name, exc))
+    except LookupError:
+        raise SystemExit("%s: no company log for %s (company add makes it)" % (args.cmd_name, args.tenant))
+
+
+def _read_json_file(args, path):
+    try:
+        with open(path, encoding="utf-8") as fh:
+            return json.load(fh)
+    except (OSError, ValueError) as exc:
+        raise SystemExit("%s: %s is not a readable JSON file (%s)" % (args.cmd_name, path, type(exc).__name__))
+
+
+def _by(args):
+    by = (args.by or "").strip()
+    if not by or len(by) > 120 or any(ord(ch) < 32 for ch in by):
+        raise SystemExit("%s: --by names the owner (a short label, recorded as operator:<by>)" % args.cmd_name)
+    return by
+
+
+def cmd_company_add(args, out, stdin):
+    _service, cs = _owner_company(args, create=True)
+    cs.close()
+    print("%s\tcompany\tready (every token of the tenant reads it; company grant to write)" % args.tenant, file=out)
+
+
+def cmd_company_grant(args, out, stdin):
+    _service, cs = _owner_company(args)
+    try:
+        cs.grant(args.employee, args.mode, by="relay-owner")
+    except Exception as exc:  # the engine's ProjectError
+        raise SystemExit("%s: %s" % (args.cmd_name, exc))
+    finally:
+        cs.close()
+    print("company\t%s\t%s" % (args.employee, args.mode), file=out)
+
+
+def cmd_company_revoke(args, out, stdin):
+    _service, cs = _owner_company(args)
+    try:
+        removed = cs.revoke(args.employee, by="relay-owner")
+    finally:
+        cs.close()
+    print("company\t%s\t%s" % (args.employee, "revoked" if removed else "had no grant"), file=out)
+
+
+def _append(args, out, batch):
+    by = _by(args)
+    service, cs = _owner_company(args)
+    try:
+        res = cs.append(batch, author="operator:" + by, operator=True, key=args.key)
+    except service.ProjectError as exc:
+        raise SystemExit("%s: %s" % (args.cmd_name, exc))
+    finally:
+        cs.close()
+    print("company\tseq %d-%d\t%s" % (res["seq_from"], res["seq_to"], " ".join(res["ids"])), file=out)
+
+
+def cmd_company_append(args, out, stdin):
+    """FILE: a JSON list of company entries [{kind, body}] (person, alias, unalias, retire, retract, policy, and
+    delegation children; a root goes through append-root)."""
+    batch = _read_json_file(args, args.file)
+    if not isinstance(batch, list) or not batch or not all(isinstance(i, dict) for i in batch):
+        raise SystemExit("%s: FILE holds a non-empty JSON list of {kind, body}" % args.cmd_name)
+    for item in batch:
+        body = item.get("body")
+        if item.get("kind") == "delegation" and isinstance(body, dict) and body.get("parent") is None:
+            raise SystemExit("%s: a root delegation goes through `company append-root` (exported with verified_on)"
+                             % args.cmd_name)
+    _append(args, out, [{"kind": i.get("kind"), "body": i.get("body", {})} for i in batch])
+
+
+def cmd_company_append_root(args, out, stdin):
+    """FILE: one root written by `synthetics authority delegate ... --export FILE` on the host holding its sources."""
+    service, _conninfo = _engine(args)
+    body = _read_json_file(args, args.file)
+    try:
+        body = service.check_exported_root(body)
+    except service.ProjectError as exc:
+        raise SystemExit("%s: %s" % (args.cmd_name, exc))
+    _append(args, out, [{"kind": "delegation", "body": body}])
+
+
+def cmd_company_show(args, out, stdin):
+    _service, cs = _owner_company(args)
+    try:
+        grants = ",".join("%s=%s" % (g["employee"], g["mode"]) for g in cs.grants())
+        st = cs.state()
+        print("company\thead %d\tpeople %d\tdelegations %d\t%s" % (
+            cs.head_seq(), len(st["people"]), len(st["delegations"]), grants or "-"), file=out)
+    finally:
+        cs.close()
+
+
 def parser():
     p = argparse.ArgumentParser(prog="relay")
     where = p.add_mutually_exclusive_group(required=True)
@@ -457,6 +567,23 @@ def parser():
     t.set_defaults(func=cmd_project_revoke, cmd_name="project revoke")
     t = project.add_parser("list"); t.add_argument("tenant")
     t.set_defaults(func=cmd_project_list, cmd_name="project list")
+
+    company = sub.add_parser("company", help="the company log (Postgres, engine at PROJECTS_PIN), owner login"
+                             ).add_subparsers(dest="sub", required=True)
+    t = company.add_parser("add"); t.add_argument("tenant")
+    t.set_defaults(func=cmd_company_add, cmd_name="company add")
+    t = company.add_parser("grant"); t.add_argument("tenant"); t.add_argument("employee")
+    t.add_argument("mode", choices=["read", "write"]); t.set_defaults(func=cmd_company_grant, cmd_name="company grant")
+    t = company.add_parser("revoke"); t.add_argument("tenant"); t.add_argument("employee")
+    t.set_defaults(func=cmd_company_revoke, cmd_name="company revoke")
+    t = company.add_parser("append", help="FILE: a JSON list of entries [{kind, body}]; not a root")
+    t.add_argument("tenant"); t.add_argument("file"); t.add_argument("--by", required=True); t.add_argument("--key")
+    t.set_defaults(func=cmd_company_append, cmd_name="company append")
+    t = company.add_parser("append-root", help="FILE: a root from `synthetics authority delegate ... --export`")
+    t.add_argument("tenant"); t.add_argument("file"); t.add_argument("--by", required=True); t.add_argument("--key")
+    t.set_defaults(func=cmd_company_append_root, cmd_name="company append-root")
+    t = company.add_parser("show"); t.add_argument("tenant")
+    t.set_defaults(func=cmd_company_show, cmd_name="company show")
 
     t = sub.add_parser("sweep", help="expire old undelivered mail; --purge: the owner's scheduled job")
     t.add_argument("--purge", action="store_true", help="also delete done messages past each tenant's retention")
