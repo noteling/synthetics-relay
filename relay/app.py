@@ -1,7 +1,9 @@
 """WSGI app. Plain callable: tests call it in-process; `serve` runs it under waitress behind a TLS proxy.
 
 Every route needs a `relay` bearer token. The tenant and the employee come only from that token
-(tenancy.scope_for); no handler reads a tenant or sender from the URL, query or body.
+(tenancy.scope_for); no handler reads a tenant or sender from the URL, query or body. The project memory routes
+(/v1/project..., /v1/runs/...; storage P3b) are relay/projects.py: the same token, clock and rate checks, then the
+engine's projectservice on a Postgres relay, 404 projects_disabled otherwise.
 """
 from __future__ import annotations
 
@@ -16,7 +18,7 @@ from collections import namedtuple
 from datetime import datetime, timezone
 from urllib.parse import parse_qs
 
-from . import tenancy
+from . import projects, tenancy
 from .core import LEASE_S, MAILBOX_CAP, MESSAGE_RE, check_lease
 from .storage import open_storage
 
@@ -37,7 +39,7 @@ class HTTPError(Exception):
 
 
 STATUS = {200: "200 OK", 400: "400 Bad Request", 401: "401 Unauthorized", 403: "403 Forbidden",
-          404: "404 Not Found", 405: "405 Method Not Allowed", 411: "411 Length Required",
+          404: "404 Not Found", 405: "405 Method Not Allowed", 409: "409 Conflict", 411: "411 Length Required",
           413: "413 Payload Too Large", 415: "415 Unsupported Media Type", 429: "429 Too Many Requests",
           500: "500 Internal Server Error", 503: "503 Service Unavailable"}
 
@@ -158,6 +160,7 @@ class App(object):
         self.fault_release = threading.Event()
         self._fault_lock = threading.Lock()
         self._faults_fired = set()
+        self.projects = projects.Mount(self.control)  # storage P3b: /v1/project... and /v1/runs/...
 
     def fault(self, kind, ids):
         """A1 test hook (FAULT_ENV): no-op unless serve set faults[kind] and this request committed some ids."""
@@ -191,18 +194,22 @@ class App(object):
         data = json.dumps(body).encode("utf-8")
         headers = [("Content-Type", "application/json")] + headers + [
             ("Content-Length", str(len(data))), ("Cache-Control", "no-store"), ("X-Content-Type-Options", "nosniff")]
-        start_response(STATUS[status], headers)
+        start_response(STATUS.get(status) or "%d Error" % status, headers)
         return [data]
 
     def handle(self, environ):
         path = environ.get("PATH_INFO") or "/"
         method = environ.get("REQUEST_METHOD", "GET")
-        matches = [r for r in ROUTES if r.path == path]
-        if not matches:
-            return 404, {"error": "not found"}, []
-        route = next((r for r in matches if r.method == method), None)
-        if route is None:
-            return 405, {"error": "method not allowed"}, [("Allow", ", ".join(r.method for r in matches))]
+        if projects.is_project_path(path):
+            # Project memory (P3b): the engine's contract decides the method and the route; same auth as below.
+            route = Route(method, path, None, "relay")
+        else:
+            matches = [r for r in ROUTES if r.path == path]
+            if not matches:
+                return 404, {"error": "not found"}, []
+            route = next((r for r in matches if r.method == method), None)
+            if route is None:
+                return 405, {"error": "method not allowed"}, [("Allow", ", ".join(r.method for r in matches))]
         try:
             scope = tenancy.scope_for(environ, self.control, route.auth, self.clock())
         except tenancy.AuthError as exc:
@@ -217,6 +224,8 @@ class App(object):
             if wait:
                 return 429, {"error": "rate limited"}, [("Retry-After", str(wait))]
             self.control.touch(scope.token["token_id"], now)
+            if route.handler is None:
+                return self.projects.serve(scope, method, path, environ, _query(environ), MAX_BYTES)
             scope.store.sweep(now)
             return 200, route.handler(self, scope, environ), []
         except HTTPError as exc:
