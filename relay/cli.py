@@ -293,6 +293,114 @@ def cmd_serve(args, out, stdin):
         app.close()
 
 
+# ---- project memory, the owner's side (storage P3b, ruling D3) ------------------------------------------------
+def _engine(args):
+    """The pinned engine and the owner's connection string; Postgres only."""
+    from . import projects
+    if not getattr(args, "pg_conninfo_file", None):
+        raise SystemExit("%s: project memory needs Postgres (--pg-conninfo-file)" % args.cmd_name)
+    try:
+        conninfo = read_conninfo(args.pg_conninfo_file)
+    except ValueError as exc:
+        raise SystemExit("%s: %s" % (args.cmd_name, exc))
+    service, reason = projects.load_engine(conninfo)
+    if service is None:
+        raise SystemExit("%s: %s" % (args.cmd_name, reason))
+    return service, conninfo
+
+
+def _owner_project(args, create=False):
+    """The project as the owner sees it (relay_owner): the tenant must exist, and so must the project unless
+    create."""
+    service, conninfo = _engine(args)
+    name = args.project
+    if not service.PROJECT_NAME.fullmatch(name) or name == "company":
+        raise SystemExit("%s: a project name is 1-64 of a-z 0-9 _ - (not company)" % args.cmd_name)
+
+    def known(c):
+        return any(t["id"] == args.tenant for t in c.tenants())
+    if not _with_control(args, known):
+        raise SystemExit("%s: no such tenant" % args.cmd_name)
+    pg = service.pg
+    try:
+        be = pg.PostgresProjectBackend(conninfo, args.tenant, name, create=create)
+    except pg.SchemaError as exc:
+        raise SystemExit("%s: %s" % (args.cmd_name, exc))
+    if not be._one("SELECT 1 FROM projects WHERE tenant_id = %s AND name = %s", (args.tenant, name)):
+        be.close()
+        raise SystemExit("%s: no project %s (project add makes it)" % (args.cmd_name, name))
+    return service._ServerProject(be, name)
+
+
+def cmd_project_migrate(args, out, stdin):
+    service, conninfo = _engine(args)
+    pg = service.pg
+    try:
+        be = pg.PostgresProjectBackend(conninfo, "t-owner", "migrate", migrating=True)
+    except pg.SchemaError as exc:
+        raise SystemExit("%s: %s" % (args.cmd_name, exc))
+    try:
+        be.migrate()
+        version = be.schema_version()
+    except pg.SchemaError as exc:
+        raise SystemExit("%s: %s" % (args.cmd_name, exc))
+    finally:
+        be.close()
+    print("project schema version %d" % version, file=out)
+
+
+def cmd_project_add(args, out, stdin):
+    """Makes the project closed: its grants are enforced from the start, so no token of the tenant reads or writes
+    it until `project grant` (a single-box project is open until its first grant; a company one never is)."""
+    ps = _owner_project(args, create=True)
+    try:
+        at = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
+
+        def close_it(be):
+            if be.meta_get("grants") != "on":
+                be.meta_put("grants", "on")
+                be.audit(at, "grants_on", json.dumps({"by": "relay-owner"}, sort_keys=True))
+        ps._warranted(None, close_it)
+    finally:
+        ps.close()
+    print("%s\t%s\tclosed until project grant" % (args.tenant, args.project), file=out)
+
+
+def cmd_project_grant(args, out, stdin):
+    ps = _owner_project(args)
+    try:
+        ps.grant(args.employee, args.mode, by="relay-owner")
+    except Exception as exc:  # the engine's ProjectError: an employee id or mode it refuses
+        raise SystemExit("%s: %s" % (args.cmd_name, exc))
+    finally:
+        ps.close()
+    print("%s\t%s\t%s" % (args.project, args.employee, args.mode), file=out)
+
+
+def cmd_project_revoke(args, out, stdin):
+    ps = _owner_project(args)
+    try:
+        removed = ps.revoke(args.employee, by="relay-owner")
+    finally:
+        ps.close()
+    print("%s\t%s\t%s" % (args.project, args.employee, "revoked" if removed else "had no grant"), file=out)
+
+
+def cmd_project_list(args, out, stdin):
+    service, conninfo = _engine(args)
+    with service.pg.PostgresRunRegister(conninfo, args.tenant) as reg:
+        names = [r[0] for r in reg._q("SELECT name FROM projects WHERE tenant_id = %s ORDER BY name",
+                                      (args.tenant,))]
+    for name in names:
+        args.project = name
+        ps = _owner_project(args)
+        try:
+            grants = ",".join("%s=%s" % (g["employee"], g["mode"]) for g in ps.grants())
+            print("%s\thead %d\t%s" % (name, ps.head_seq(), grants or "-"), file=out)
+        finally:
+            ps.close()
+
+
 def parser():
     p = argparse.ArgumentParser(prog="relay")
     where = p.add_mutually_exclusive_group(required=True)
@@ -336,6 +444,19 @@ def parser():
     t = route.add_parser("remove"); t.add_argument("tenant"); t.add_argument("sender"); t.add_argument("recipient")
     t.set_defaults(func=cmd_route_remove, cmd_name="route remove")
     t = route.add_parser("list"); t.add_argument("tenant"); t.set_defaults(func=cmd_route_list, cmd_name="route list")
+
+    project = sub.add_parser("project", help="project memory (Postgres, engine at PROJECTS_PIN), owner login"
+                             ).add_subparsers(dest="sub", required=True)
+    t = project.add_parser("migrate", help="create or upgrade the projects schema (after migrate)")
+    t.set_defaults(func=cmd_project_migrate, cmd_name="project migrate")
+    t = project.add_parser("add"); t.add_argument("tenant"); t.add_argument("project")
+    t.set_defaults(func=cmd_project_add, cmd_name="project add")
+    t = project.add_parser("grant"); t.add_argument("tenant"); t.add_argument("project"); t.add_argument("employee")
+    t.add_argument("mode", choices=["read", "write"]); t.set_defaults(func=cmd_project_grant, cmd_name="project grant")
+    t = project.add_parser("revoke"); t.add_argument("tenant"); t.add_argument("project"); t.add_argument("employee")
+    t.set_defaults(func=cmd_project_revoke, cmd_name="project revoke")
+    t = project.add_parser("list"); t.add_argument("tenant")
+    t.set_defaults(func=cmd_project_list, cmd_name="project list")
 
     t = sub.add_parser("sweep", help="expire old undelivered mail; --purge: the owner's scheduled job")
     t.add_argument("--purge", action="store_true", help="also delete done messages past each tenant's retention")

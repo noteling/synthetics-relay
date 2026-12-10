@@ -1,0 +1,8 @@
+# Project memory routes (storage P3b, P0 r0 3.3; ruling D1): the relay mounts the engine's projectservice.dispatch.
+# The engine package (noteling/synthetic) is installed beside the relay at this commit; relay/projects.py refuses to
+# serve /v1/project and /v1/runs (404 projects_disabled) unless every file below hashes as listed here.
+# tests/test_p3b_projects.py checks this file against SYNTHETIC_SRC (a checkout or archive of the commit).
+commit a878797b72163ce17822142deece832df177f43c
+file synthetics/projects.py e39baa267472a34913ad13ae626b60bcca03948f831d20e44f66c4155bf24f96
+file synthetics/projectservice.py 503d08fba042d93204a54ba8476edd179cdcf922f44a0313015ad082373fd07d
+file synthetics/projectstore/postgres.py 3c7929c4317566a807adfbc91d2fc2695404b165b66776e2ed5a35e51026c7ac
