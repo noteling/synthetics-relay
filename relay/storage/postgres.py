@@ -330,6 +330,9 @@ class PostgresStorage(Storage):
                 raise ValueError("no such tenant")
             for table in TENANT_TABLES:
                 conn.execute("DELETE FROM %s WHERE tenant_id = %%s" % table, (tenant_id,))
+            # e7: the tenant's tokens go next, and their rate buckets with them.
+            conn.execute("DELETE FROM rate_buckets WHERE token_id IN (SELECT id FROM tokens WHERE tenant_id = %s)",
+                         (tenant_id,))
             conn.execute("DELETE FROM tokens WHERE tenant_id = %s", (tenant_id,))
             conn.execute("DELETE FROM tenants WHERE id = %s", (tenant_id,))
 
@@ -398,6 +401,69 @@ class PostgresStorage(Storage):
 
     def touch(self, token_id, at):
         self.conn.execute("UPDATE tokens SET last_used_at = %s WHERE id = %s", (at, token_id))
+
+    # ---- migrate-legacy (S6; owner) ---------------------------------------------------------------
+    def import_tenant(self, bundle, resume=False):
+        """Owner only. Messages keep the legacy order (seq is generated in that order); months before the first
+        partition land in messages_default, which ensure_partitions moves out when it creates their month."""
+        tenant = bundle["tenant"]
+        t = tenant["id"]
+        if not TENANT_ID_RE.fullmatch(t or ""):
+            raise ValueError("bad tenant id")
+        if not self.is_owner:
+            raise PermissionError("only the owner login (%s) runs migrate-legacy" % OWNER_ROLE)
+        ts = tenancy.parse_ts
+        opt = lambda v: None if v is None else ts(v)
+        with _TenantTx(self.conn, t) as conn:
+            conn.execute("SELECT pg_advisory_xact_lock(%s)", (LOCK_KEY,))
+            if conn.execute("SELECT 1 FROM tenants WHERE id = %s", (t,)).fetchone() and not resume:
+                raise ValueError("tenant %s is already here; run again with --resume to copy only what is missing" % t)
+            conn.execute("INSERT INTO tenants (id, name, created_at, disabled_at) VALUES (%s, %s, %s, %s) "
+                         "ON CONFLICT DO NOTHING", (t, tenant["name"], ts(tenant["created_at"]),
+                                                    opt(tenant["disabled_at"])))
+            for k in bundle["tokens"]:
+                conn.execute("INSERT INTO tokens (id, tenant_id, kind, source_label, host, sha256, created_at, "
+                             "revoked_at, last_used_at) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s) "
+                             "ON CONFLICT DO NOTHING",
+                             (k["id"], t, k["kind"], k["source_label"], k["host"], k["sha256"], ts(k["created_at"]),
+                              opt(k["revoked_at"]), opt(k["last_used_at"])))
+            for r in bundle["routes"]:
+                conn.execute("INSERT INTO routes (tenant_id, sender, recipient, created_at) VALUES (%s, %s, %s, %s) "
+                             "ON CONFLICT DO NOTHING", (t, r["sender"], r["recipient"], ts(r["created_at"])))
+            for e in bundle["envelopes"]:
+                created = ts(e["created_at"])
+                claimed = conn.execute("INSERT INTO message_ids (tenant_id, id, sender, payload_sha256, created_at) "
+                                       "VALUES (%s, %s, %s, %s, %s) ON CONFLICT DO NOTHING RETURNING id",
+                                       (t, e["id"], e["sender"], e["payload_sha256"], created)).fetchone()
+                if claimed is None:
+                    continue      # already copied (resume)
+                body = None if e["body"] is None else e["body"].encode("utf-8")
+                conn.execute(
+                    "INSERT INTO messages (tenant_id, id, sender, recipient, kind, payload_sha256, meta, body, "
+                    "body_encoding, answers, correlated, answers_envelope, state, created_at, fetched_at, done_at, "
+                    "event_id, error, late_reply) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, "
+                    "%s, %s, %s, %s)",
+                    (t, e["id"], e["sender"], e["recipient"], e["kind"], e["payload_sha256"], e["meta"], body,
+                     BODY_ENCODING, e["answers"], e["correlated"], e["answers_envelope"], e["state"], created,
+                     opt(e["fetched_at"]), opt(e["done_at"]), e["event_id"], e["error"], e["late_reply"] or 0))
+            for q in bundle["questions"]:
+                conn.execute("INSERT INTO questions (tenant_id, envelope_id, asker, recipient, question_id, state, "
+                             "created_at) VALUES (%s, %s, %s, %s, %s, %s, %s) ON CONFLICT DO NOTHING",
+                             (t, q["envelope_id"], q["asker"], q["recipient"], q["question_id"], q["state"],
+                              ts(q["created_at"])))
+            for c in bundle["counters"]:
+                conn.execute("INSERT INTO counters (tenant_id, employee, name, n) VALUES (%s, %s, %s, %s) "
+                             "ON CONFLICT DO NOTHING", (t, c["employee"], c["name"], c["n"]))
+
+    def table_counts(self, tenant_id):
+        self._known_tenant(tenant_id)
+        out = {}
+        with _TenantTx(self.conn, tenant_id) as conn:
+            for name, table in (("tokens", "tokens"), ("routes", "routes"), ("envelopes", "messages"),
+                                ("questions", "questions"), ("counters", "counters")):
+                out[name] = conn.execute("SELECT count(*) FROM %s WHERE tenant_id = %%s" % table,
+                                         (tenant_id,)).fetchone()[0]
+        return out
 
     # ---- routes (owner) ---------------------------------------------------------------------------
     def _known_tenant(self, tenant_id):
@@ -494,6 +560,9 @@ class PostgresTenant(TenantView):
                     conn.execute("DELETE FROM questions WHERE tenant_id = %s AND NOT EXISTS "
                                  "(SELECT 1 FROM messages m WHERE m.tenant_id = questions.tenant_id "
                                  "AND m.id = questions.envelope_id)", (t,))
+                # e7: a revoked token never takes from its bucket again.
+                conn.execute("DELETE FROM rate_buckets WHERE token_id IN (SELECT id FROM tokens WHERE "
+                             "tenant_id = %s AND revoked_at IS NOT NULL)", (t,))
         return {"expired": expired, "purged": purged}
 
     # ---- send ---------------------------------------------------------------------------------
