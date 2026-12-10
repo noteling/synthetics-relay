@@ -7,10 +7,13 @@
 # P4b1 (engine PR #248, merge 0896606f; same tree as its head db89b9b): the company log on the server
 # (/v1/company). roster.py (CompanyStore rules, company_mode) and authority.py (scope, covering, policy checks it
 # calls) join the list.
-commit 0896606f22b8baf5439bbd8c7f45a6a2fe9e72d8
+# P4c (engine PR #250, merge b2b51f6; same tree as its head 4e3be6c9): the owner's vouch. The server stamps
+# capture.vouched_by at ingest, the fold counts a vouched capture as human, and migration 2 stops relay_app from
+# writing an operator:* entry. The file list is unchanged.
+commit b2b51f6bca8751033437a1afb027cb3b7d911870
 file synthetics/authority.py 059b7b7d8aff03a74043d90394e6630b943e300e4b309e0a8586857016986588
-file synthetics/projectlog.py 4e1b17b6fd4a4089eb107120d145be3a8bdba831d34c02bd481e74e717cf1a86
-file synthetics/projects.py 203b89c76f07a5a662207fc917dc25cd9cd2acd0eef607329f55777750eaa7ff
-file synthetics/projectservice.py 9f0834c1cbef00f114cc9d9aa9a78ed6aaef82202199b5c71d3f38bbf07c6d55
-file synthetics/projectstore/postgres.py 3c7929c4317566a807adfbc91d2fc2695404b165b66776e2ed5a35e51026c7ac
-file synthetics/roster.py 6e2d6847c754cd2f9f5080f26e586c78450773eecec470b27ac1636bef35e38b
+file synthetics/projectlog.py f39adc15a04eafc7d4b235633665124aa92dd189c557b181c147203e0faff145
+file synthetics/projects.py 69d710e3b97a5c1af566d70e66fc9a7762ff072091dd9c6bff80a25ba4632535
+file synthetics/projectservice.py ff56ed1bbff3fbb0991582c6bdcc66d78a7788c74c2b10b9eb91cdb94d51b34c
+file synthetics/projectstore/postgres.py 34b95b31202ad5f2777273ae17aa0d0a62304b7e0f0bcbaef7237069694739d8
+file synthetics/roster.py f3811cc1ff1e898f3d4b5e81aa96522eadb8b63557e033e656937d66cfd6540e

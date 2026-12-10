@@ -500,6 +500,71 @@ def cmd_company_append_root(args, out, stdin):
     _append(args, out, [{"kind": "delegation", "body": body}])
 
 
+# ---- the owner's vouch (storage P4c, engine PR #250) -------------------------------------------------------------
+# `company vouch TENANT P X` lets employee X's authenticated captures claiming role human, sent through X's token's
+# ingest route in project P, count as human sources (they can ground intents). It is a company-log entry `vouch`
+# written as operator:<by>; `company unvouch` retracts it. The server stamps capture.vouched_by at ingest; a stamp
+# is permanent (unvouching stops future stamps; redact is the remedy for past sources). Each writes an audit row in
+# the same transaction as its entry. Owner login only: no token route vouches (owner_only), and relay_app may not
+# insert an operator:* entry (engine migration 2).
+def _vouch_write(args, out, item, action, detail):
+    by = _by(args)
+    service, cs = _owner_company(args)
+    detail = dict(detail, by="operator:" + by)
+    at = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
+
+    def audit(_conn):
+        cs.backend.audit(at, action, json.dumps(detail, sort_keys=True))
+    try:
+        return cs.append([item], author="operator:" + by, operator=True, guard=audit)["ids"][0]
+    except service.ProjectError as exc:
+        raise SystemExit("%s: %s" % (args.cmd_name, exc))
+    except Exception as exc:  # the database refusing relay_app (migration 2: no operator:* entry)
+        raise SystemExit("%s: refused by the database (%s: %s)" % (
+            args.cmd_name, type(exc).__name__, str(exc).splitlines()[0] if str(exc) else ""))
+    finally:
+        cs.close()
+
+
+def cmd_company_vouch(args, out, stdin):
+    body = {"project": args.project, "employee": args.employee, "source": "owner relay CLI (company vouch)",
+            "certainty": "stated"}
+    if args.note is not None:
+        body["note"] = args.note
+    vid = _vouch_write(args, out, {"kind": "vouch", "body": body}, "vouch_on",
+                       {"project": args.project, "employee": args.employee})
+    print("company\tvouch\t%s\t%s\t%s" % (vid, args.project, args.employee), file=out)
+
+
+def _active_vouches(args):
+    _service, cs = _owner_company(args)
+    try:
+        return cs.state()["vouches"]
+    finally:
+        cs.close()
+
+
+def cmd_company_unvouch(args, out, stdin):
+    _by(args)
+    hit = [vid for vid, v in _active_vouches(args).items()
+           if v["project"] == args.project and v["employee"] == args.employee]
+    if not hit:
+        raise SystemExit("%s: no active vouch for %s in %s" % (args.cmd_name, args.employee, args.project))
+    (vid,) = hit  # the engine keeps one active vouch per pair (already_vouched)
+    _vouch_write(args, out, {"kind": "retract", "body": {"target": vid}}, "vouch_off",
+                 {"project": args.project, "employee": args.employee, "vouch": vid})
+    print("company\tunvouched\t%s\t%s\t%s" % (vid, args.project, args.employee), file=out)
+
+
+def cmd_company_vouches(args, out, stdin):
+    vouches = _active_vouches(args)
+    if not vouches:
+        print("company\tno vouches", file=out)
+    for vid, v in sorted(vouches.items(), key=lambda kv: (kv[1]["project"], kv[1]["employee"], kv[0])):
+        print("vouch\t%s\t%s\t%s\t%s\t%s\t%s" % (vid, v["project"], v["employee"], v["by"], v["at"],
+                                               v.get("note") or "-"), file=out)
+
+
 def cmd_company_show(args, out, stdin):
     _service, cs = _owner_company(args)
     try:
@@ -584,6 +649,18 @@ def parser():
     t.set_defaults(func=cmd_company_append_root, cmd_name="company append-root")
     t = company.add_parser("show"); t.add_argument("tenant")
     t.set_defaults(func=cmd_company_show, cmd_name="company show")
+    t = company.add_parser("vouch", help="employee X's authenticated human captures in project P count as human "
+                                         "(owner grant, storage P4c)")
+    t.add_argument("tenant"); t.add_argument("project"); t.add_argument("employee")
+    t.add_argument("--by", required=True); t.add_argument("--note")
+    t.set_defaults(func=cmd_company_vouch, cmd_name="company vouch")
+    t = company.add_parser("unvouch", help="retract the active vouch for X in P (future captures only)")
+    t.add_argument("tenant"); t.add_argument("project"); t.add_argument("employee")
+    t.add_argument("--by", required=True)
+    t.set_defaults(func=cmd_company_unvouch, cmd_name="company unvouch")
+    t = company.add_parser("vouches", help="list the active vouches")
+    t.add_argument("tenant")
+    t.set_defaults(func=cmd_company_vouches, cmd_name="company vouches")
 
     t = sub.add_parser("sweep", help="expire old undelivered mail; --purge: the owner's scheduled job")
     t.add_argument("--purge", action="store_true", help="also delete done messages past each tenant's retention")
