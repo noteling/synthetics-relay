@@ -40,8 +40,9 @@ from urllib import error as urlerror
 from urllib import parse as urlparse
 from urllib import request as urlrequest
 
-EMPLOYEE_RE = re.compile(r"employee-[0-9a-f]{32}")
-CLAIM_WAIT = 600   # claim C2 (c5): seconds a held follow-up waits for the coordinator before it is released   # always fullmatch: re.match with $ accepts a trailing "\n"
+EMPLOYEE_RE = re.compile(r"employee-[0-9a-f]{32}")   # always fullmatch: re.match with $ accepts a trailing "\n"
+CLAIM_WAIT = 600   # claim C2 (c5): seconds a held follow-up waits for the coordinator before it is released
+LEG_CLAIM_RETRY = 120   # C2b: a held_by leg claim is asked again after this long, or at the holder's lease end
 ERROR_RE = re.compile(r"^[a-z][a-z0-9_]{0,63}$")
 LOCAL_HOSTS = ("127.0.0.1", "localhost", "::1")
 BATCH = 50
@@ -220,6 +221,9 @@ class Channel(object):
     def claim_result(self, items):
         return self.call("claim-result", lines=items)[1]
 
+    def ask_claim_in(self, items):
+        return self.call("ask-claim-in", lines=items)[1]
+
     def leg_handled(self, source, external_id):
         code, rows = self.call("leg-handled", "--source", source, "--external-id", external_id)
         return rows[0] if rows else {"result": "rejected", "error": {"code": "exit_%s" % code}}
@@ -267,6 +271,9 @@ class State(object):
         # claims_silent[coordinator] = since: a claim to it timed out unanswered and nothing has come back since.
         # While it is known silent, new held rows are released at once (claim_unconfirmed), still claimed.
         self.claims_silent = data.get("claims_silent") or {}
+        # C2b: leg_claims[leg envelope id] = {home, asker, at, n, sent, step?, until?, answered_at?}: a team-ask leg
+        # this member claimed from its asker before feeding it (member side).
+        self.leg_claims = data.get("leg_claims") or {}
 
     def leg_in(self, employee_id, event_id):
         return (self.legs_in.get(employee_id) or {}).get(event_id or "")
@@ -293,6 +300,9 @@ class State(object):
             for event_id, value in list(legs.items()):
                 if value.get("at", "") < cutoff:
                     del legs[event_id]
+        for env_id, value in list(self.leg_claims.items()):   # C2b: a leg the relay expired is never listed again
+            if value.get("at", "") < cutoff:
+                del self.leg_claims[env_id]
 
     def save(self):
         folder = os.path.dirname(os.path.abspath(self.path))
@@ -301,7 +311,7 @@ class State(object):
             with os.fdopen(fd, "w", encoding="utf-8") as handle:
                 json.dump({"questions": self.questions, "inflight": self.inflight, "legs": self.legs,
                            "legs_in": self.legs_in, "claims": self.claims,
-                           "claims_silent": self.claims_silent}, handle, sort_keys=True)
+                           "claims_silent": self.claims_silent, "leg_claims": self.leg_claims}, handle, sort_keys=True)
             os.chmod(tmp, 0o600)
             os.replace(tmp, self.path)
         except BaseException:
@@ -714,6 +724,13 @@ class RelayClient(object):
                     if ack:
                         acks.append(ack)
                     continue
+            if env.get("team_ask") and self.claims_via:
+                gate = self.leg_gate(home, env)
+                if gate == "wait":
+                    continue          # unacked: listed again once its 60 s lease runs out
+                if isinstance(gate, dict):
+                    acks.append(gate)
+                    continue
             line = self.feed_line(env)
             if env.get("team_ask"):
                 line["team_ask"] = {"project": env["team_ask"]["project"], "ask": env["team_ask"]["ask"],
@@ -740,6 +757,7 @@ class RelayClient(object):
                 if env.get("kind") == "question":
                     questions[row["event_id"]] = {"env": env["id"], "at": iso(self.clock())}
                 if env.get("team_ask"):
+                    self.state.leg_claims.pop(env["id"], None)
                     self.state.legs_in.setdefault(home.employee_id, {})[row["event_id"]] = {
                         "env": env["id"], "asker": env["from"], "project": env["team_ask"]["project"],
                         "ask": env["team_ask"]["ask"], "at": iso(self.clock())}
@@ -1048,6 +1066,8 @@ class RelayClient(object):
             self.note(home, "claim_unsupported", envelope=env["id"])
             return reject("claim_unsupported")
         claim = env.get("claim") or {}
+        if claim.get("scope") == "ask":
+            return self.inbound_ask_claim(home, env, claim, features, reject)
         if claim.get("step") == "claim":
             if self.claims_via != home.employee_id:
                 self.note(home, "claim_not_coordinator", envelope=env["id"])
@@ -1100,6 +1120,109 @@ class RelayClient(object):
         code = (row.get("error") or {}).get("code")
         self.note(home, "claim_result_rejected", message_id=ref, error=code)
         return reject(code)
+
+    # -- C2b: a remote member claims its team-ask leg from the asker before the leg is fed -------------------------
+
+    def leg_gate(self, home, env):
+        """Member side (claims_via set): "feed", "wait" (leave the leg unacked) or a ready ack (the ask ended).
+        One claim per attempt goes to the asker. held_by is asked again at the holder's lease end or after 2 min,
+        whichever is first. An asker silent for claim_wait (or already known silent) doesn't freeze this member: the
+        leg is fed, noted claim_unconfirmed."""
+        now = self.clock()
+        asker = env["from"]
+        entry = self.state.leg_claims.get(env["id"])
+        if entry is None or entry.get("home") != home.employee_id:
+            entry = {"home": home.employee_id, "asker": asker, "at": iso(now), "n": 0, "sent": False}
+            self.state.leg_claims[env["id"]] = entry
+            self.send_leg_claim(home, env, entry)
+            if asker in self.state.claims_silent:
+                self.note(home, "leg_claim_unconfirmed_silent", envelope=env["id"])
+                return "feed"
+            return "wait"
+        step = entry.get("step")
+        if step == "granted":
+            return "feed"
+        if step == "final":
+            self.state.leg_claims.pop(env["id"], None)
+            self.note(home, "leg_claim_final", envelope=env["id"], state=entry.get("state"))
+            return {"id": env["id"], "result": "rejected", "error": "ask_ended"}
+        if step == "held_by":
+            due = min(parse_ts(entry["until"]), parse_ts(entry["answered_at"]) + timedelta(seconds=LEG_CLAIM_RETRY))
+            if now >= due:
+                entry.update(step=None, at=iso(now), sent=False)
+                entry["n"] += 1
+                self.send_leg_claim(home, env, entry)
+            return "wait"
+        if not entry.get("sent"):
+            self.send_leg_claim(home, env, entry)
+        if now - parse_ts(entry["at"]) >= timedelta(seconds=self.claim_wait):
+            self.state.claims_silent.setdefault(asker, iso(now))
+            self.note(home, "leg_claim_unconfirmed", envelope=env["id"])
+            return "feed"
+        return "wait"
+
+    def send_leg_claim(self, home, env, entry):
+        team = env["team_ask"]
+        claim = {"scope": "ask", "step": "claim", "ref": env["id"], "project": team["project"], "ask": team["ask"]}
+        out = self.claim_env(home, entry["asker"], "leg-claim:%d" % entry["n"], claim)
+        state, error = self.send_env(home, out)
+        if state == "sent":
+            entry["sent"] = True
+            self.note(home, "leg_claim_sent", envelope=env["id"])
+        elif state == "refused":
+            # The relay won't carry it: no answer can come, so the wait decides (fed claim_unconfirmed).
+            entry["sent"] = True
+            self.note(home, "leg_claim_refused", envelope=env["id"], error=error)
+        else:
+            self.note(home, "leg_claim_send_down", envelope=env["id"])
+
+    def inbound_ask_claim(self, home, env, claim, features, reject):
+        """scope ask. Asker side (step claim): the home notes the member's claim (channel ask-claim-in) and answers.
+        Member side (granted/held_by/final): kept for leg_gate, which feeds or drops the leg on its next listing."""
+        if claim.get("step") == "claim":
+            if "ask_leg_claim" not in features:
+                self.note(home, "leg_claim_unsupported", envelope=env["id"])
+                return reject("claim_unsupported")
+            rows = home.channel.ask_claim_in([{"v": 1, "project": claim["project"], "ask": claim["ask"],
+                                               "member": env["from"]}])
+            row = rows[0] if rows else {}
+            result = row.get("result")
+            answer = {"scope": "ask", "step": result, "ref": claim["ref"]}
+            if result == "held_by" and isinstance(row.get("held_by"), dict):
+                answer.update(holder=row["held_by"].get("employee"), until=row["held_by"].get("until"),
+                              state="claimed")
+            elif result == "final":
+                answer["state"] = row.get("state")
+            elif result != "granted":
+                error = row.get("error") or {}
+                if error.get("reason") == "no_leg":
+                    return None   # the leg is sent before it is recorded: asked again after its lease
+                self.note(home, "leg_claim_in_rejected", envelope=env["id"], error=error.get("code"))
+                return reject(error.get("code"))
+            state, error = self.send_env(home, self.claim_env(home, env["from"], "answer:" + env["id"], answer))
+            if state == "down":
+                self.note(home, "leg_claim_answer_down", envelope=env["id"])
+                return None
+            self.note(home, "leg_claim_" + result, envelope=env["id"], member=env["from"])
+            return {"id": env["id"], "result": "accepted"}
+        ref = claim.get("ref") or ""
+        entry = self.state.leg_claims.get(ref)
+        if env["from"] in self.state.claims_silent and entry is not None and env["from"] == entry["asker"]:
+            self.state.claims_silent.pop(env["from"], None)
+            self.note(home, "claim_asker_back", envelope=env["id"])
+        if entry is None or entry.get("home") != home.employee_id:
+            self.note(home, "leg_claim_answer_unknown", envelope=env["id"])
+            return reject("unknown_claim")
+        if env["from"] != entry["asker"]:
+            self.note(home, "leg_claim_answer_not_asker", envelope=env["id"])
+            return reject("not_asker")
+        entry.update(step=claim["step"], answered_at=iso(self.clock()))
+        if claim["step"] == "held_by":
+            entry["until"] = claim["until"]
+        elif claim["step"] == "final":
+            entry["state"] = claim["state"]
+        self.note(home, "leg_claim_answer_" + claim["step"], envelope=env["id"])
+        return {"id": env["id"], "result": "accepted"}
 
     def feed_line(self, env):
         line = {"v": 1, "kind": "message", "external_id": env["id"], "occurred_at": env["sent_at"],

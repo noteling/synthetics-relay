@@ -22,8 +22,11 @@ TEAM_STEPS = ("answer", "pass", "handled")
 # Claim C2 (synthetic docs/request-claims.md): kind `claim` carries a "who's on it" claim to the coordinator home
 # (step claim) and its answer back (granted, held_by). Keys and IDs only: the body is always empty. Acked without an
 # inbox event, like a hop.
-CLAIM_SCOPES = ("request",)
-CLAIM_STEPS = ("claim", "granted", "held_by")
+# C2b (Codex e3): scope `ask` carries a remote member's claim on its team-ask leg to the asker home, before the leg
+# is fed: claim {project, ask}, answered granted, held_by {holder, until, state claimed} or final {state}.
+CLAIM_SCOPES = ("request", "ask")
+CLAIM_STEPS = ("claim", "granted", "held_by", "final")
+ASK_FINAL_STATES = ("answered", "closed", "passed")
 CLAIM_STATES = ("claimed", "followed_up")
 KEY_RE = re.compile(r"^[0-9a-f]{64}$")
 EMPLOYEE_RE = re.compile(r"^employee-[0-9a-f]{32}$")
@@ -183,8 +186,10 @@ def valid_team_ask(value, kind):
 
 
 def valid_claim(value):
-    """Closed shapes, all with {scope, step, ref}; ref = the claimant's outbox message id, so the answer finds its row.
-    claim: k1 and/or k2 (sha256 hex) and at. granted: nothing more. held_by: holder, until, state."""
+    """Closed shapes, all with {scope, step, ref}. Scope request: ref = the claimant's outbox message id, so the answer
+    finds its row; claim: k1 and/or k2 (sha256 hex) and at; granted: nothing more; held_by: holder, until, state.
+    Scope ask (C2b): ref = the leg's envelope id; claim: project and ask; granted: nothing more; held_by: holder,
+    until, state claimed; final: state answered|closed|passed."""
     if not isinstance(value, dict):
         return False
     if value.get("scope") not in CLAIM_SCOPES or value.get("step") not in CLAIM_STEPS:
@@ -192,6 +197,16 @@ def valid_claim(value):
     if not isinstance(value.get("ref"), str) or not MESSAGE_RE.fullmatch(value["ref"]):
         return False
     step, rest = value["step"], set(value) - {"scope", "step", "ref"}
+    if value["scope"] == "ask":
+        if step == "claim":
+            return rest == {"project", "ask"} and all(
+                isinstance(value[k], str) and value[k].strip() and len(value[k]) <= MAX_TEXT for k in rest)
+        if step == "final":
+            return rest == {"state"} and value["state"] in ASK_FINAL_STATES
+        if step == "held_by" and value.get("state") != "claimed":
+            return False
+    elif step == "final":
+        return False
     if step == "claim":
         keys = rest & {"k1", "k2"}
         if not keys or rest != keys | {"at"}:
