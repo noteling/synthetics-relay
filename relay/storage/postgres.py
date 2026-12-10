@@ -32,7 +32,7 @@ import threading
 from datetime import datetime, timedelta, timezone
 
 from .. import core, tenancy
-from ..core import Reject, canonical, correlate, valid_ack, validate_envelope
+from ..core import Reject, ack_event_ok, canonical, correlate, valid_ack, validate_envelope
 from ..tenancy import EMPLOYEE_RE, HOST_RE, TENANT_ID_RE, TOKEN_KINDS, format_ts, token_sha
 from .base import SchemaError, Storage, TenantView
 from .sqlite import migration_sha
@@ -635,8 +635,8 @@ class PostgresTenant(TenantView):
                     results.append({"id": item["id"], "result": "ok"})
                     continue
                 accepted = item["result"] in ("accepted", "duplicate")
-                if accepted and (row[2] == "hop") != ("event_id" not in item) or (row[2] == "hop" and "plain" in item):
-                    # R4b: a hop's accepted ack has no event_id; every other accepted ack names the recipient's event.
+                if accepted and not ack_event_ok(row[2], item):
+                    # R4b: a hop's ack has no event_id; a team step only with plain (T2); others name the event.
                     results.append({"id": item["id"], "result": "invalid"})
                     continue
                 key = (t, row[3], item["id"])

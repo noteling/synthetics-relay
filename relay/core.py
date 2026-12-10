@@ -14,7 +14,13 @@ QUESTION_RE = re.compile(r"^question-[0-9a-f]{32}$")
 EVENT_RE = re.compile(r"^event-[A-Za-z0-9_-]{1,64}$")
 ERROR_RE = re.compile(r"^[a-z][a-z0-9_]{0,63}$")
 TS_RE = re.compile(r"^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(\.\d{1,6})?Z$")
-KINDS = ("message", "question", "hop")
+KINDS = ("message", "question", "hop", "team")
+# Team ask T2 (Codex R-a, 12-10): a leg is a `message` with `team_ask` {project, ask}; kind `team` carries a step on a
+# leg (answer/pass member -> asker, handled asker -> member). The asker's project log is the only truth; the relay
+# checks shape only. Kinds acked without an inbox event: hop always, team unless a late answer was fed plain.
+TEAM_STEPS = ("answer", "pass", "handled")
+NO_EVENT_KINDS = ("hop",)
+OPTIONAL_EVENT_KINDS = ("team",)
 LEVELS = ("background", "normal", "urgent")
 # N2: the one hop notice Synthetics' Store._queue_hop builds (question_id, hop, person, since, via).
 HOPS = ("with-manager", "with-person", "answered-pending-relay")
@@ -68,7 +74,8 @@ EXPORT_ENVELOPE_COLUMNS = ("id", "sender", "recipient", "kind", "state", "payloa
 EXPORT_QUESTION_COLUMNS = ("envelope_id", "asker", "recipient", "question_id", "state", "created_at")
 
 REQUIRED = ("v", "id", "from", "to", "kind", "sent_at", "body")
-OPTIONAL = ("thread", "in_reply_to", "question_id", "answers", "recipient_work_id", "project", "level", "hop")
+OPTIONAL = ("thread", "in_reply_to", "question_id", "answers", "recipient_work_id", "project", "level", "hop",
+            "team_ask")
 ACK_FIELDS = ("id", "result", "event_id", "error", "late_reply", "plain")
 
 
@@ -113,6 +120,11 @@ def validate_envelope(env):
         raise Reject("bad_field")
     if env["kind"] == "hop" and not valid_hop(env.get("hop")):
         raise Reject("bad_hop")
+    if "team_ask" in env or env["kind"] == "team":
+        if env["kind"] not in ("message", "team") or not valid_team_ask(env.get("team_ask"), env["kind"]):
+            raise Reject("bad_team_ask")
+        if env["kind"] == "team" and any(k in env for k in ("in_reply_to", "answers")):
+            raise Reject("bad_field")
     if env["kind"] == "question":
         if not isinstance(env.get("question_id"), str) or not QUESTION_RE.fullmatch(env["question_id"]):
             raise Reject("bad_question_id")
@@ -136,6 +148,36 @@ def valid_hop(hop):
     if hop["hop"] == "with-person":
         return isinstance(person, str) and 0 < len(person) <= MAX_TEXT
     return person is None
+
+
+def valid_team_ask(value, kind):
+    """Closed shapes. On a leg (kind message): {project, ask}. On kind team: {step, project, ask, leg}, leg = the leg's
+    envelope id. project and ask are short nonempty text."""
+    if not isinstance(value, dict):
+        return False
+    fields = ("project", "ask") if kind == "message" else ("step", "project", "ask", "leg")
+    if set(value) != set(fields):
+        return False
+    for key in ("project", "ask"):
+        if not isinstance(value[key], str) or not value[key].strip() or len(value[key]) > MAX_TEXT:
+            return False
+    if kind == "team":
+        if value["step"] not in TEAM_STEPS:
+            return False
+        if not isinstance(value["leg"], str) or not MESSAGE_RE.fullmatch(value["leg"]):
+            return False
+    return True
+
+
+def ack_event_ok(kind, item):
+    """R4b + team ask T2: an accepted ack names the recipient's event for a message or question, never for a hop; for
+    kind team only when a late answer was fed as a plain message (then with plain). plain never on a hop."""
+    has_event = "event_id" in item
+    if kind in NO_EVENT_KINDS:
+        return not has_event and "plain" not in item
+    if kind in OPTIONAL_EVENT_KINDS:
+        return has_event == ("plain" in item)
+    return has_event
 
 
 def correlate(env, question, routed):

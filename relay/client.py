@@ -17,11 +17,14 @@ Invariants kept here (§3):
 Config (JSON): {"server": URL, "tenant": TENANT_ID, "state": PATH,
                 "synthetics": [argv...] (default [python3, -m, synthetics]), "pythonpath": PATH or null,
                 "aliases": {NAME: EMPLOYEE_ID} (optional),
+                "remote_members": [EMPLOYEE_ID, ...] (optional; team ask T2: the members this client routes to other
+                                  hosts, and the only ones it sends a home's team ask to),
                 "homes": [{"home": PATH, "employee_id": ID, "key_file": PATH, "token_file": PATH}]}
 Token and key files are read at start and never put in argv or logs.
 """
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import re
@@ -174,6 +177,27 @@ class Channel(object):
             raise ConfigError("channel uncertain failed (exit %s): %s" % (code, rows[:1]))
         return rows
 
+    # Team ask T2 (synthetic feature team_ask, docs/channel-contract.md §4.3).
+
+    def asks_out(self, members):
+        args = []
+        for member in members:
+            args += ["--member", member]
+        code, rows = self.call("asks-out", *args)
+        if code != 0:
+            raise ConfigError("channel asks-out failed (exit %s): %s" % (code, rows[:1]))
+        return rows
+
+    def ask_leg(self, items):
+        return self.call("ask-leg", lines=items)[1]
+
+    def ask_in(self, items):
+        return self.call("ask-in", lines=items)[1]
+
+    def leg_handled(self, source, external_id):
+        code, rows = self.call("leg-handled", "--source", source, "--external-id", external_id)
+        return rows[0] if rows else {"result": "rejected", "error": {"code": "exit_%s" % code}}
+
     def reconcile(self, message_id, outcome, receipt=None, routed_to=None, final=False, note=None):
         args = ["--message", message_id, "--outcome", outcome, "--by", "relay-client"]
         if receipt:
@@ -194,7 +218,12 @@ class State(object):
     """Client-local JSON (0600, atomic replace). `questions[home][event_id] = {env: envelope id, at}` remembers which
     inbound event was a question, only to fill a reply's `answers` hint (it carries no authority, §3); entries older
     than the relay's 7-day expiry are pruned (n3). `inflight[message_id]` is a sent message waiting for the
-    recipient's ack while its claim lasts."""
+    recipient's ack while its claim lasts.
+
+    Team ask T2: `legs[envelope id]` = {home, project, ask, member, at}, a leg this host's asker sent and recorded,
+    polled until the relay says acked (dropped) or rejected/expired (recorded as the member's leg_failed pass).
+    `legs_in[home][event id]` = {env, asker, project, ask, at}, a leg fed to a member here: a reply to that event
+    goes back as the leg's answer, and only that asker may stand it down. Pruned like question hints."""
 
     def __init__(self, path):
         self.path = path
@@ -205,6 +234,17 @@ class State(object):
             data = {}
         self.questions = data.get("questions") or {}
         self.inflight = data.get("inflight") or {}
+        self.legs = data.get("legs") or {}
+        self.legs_in = data.get("legs_in") or {}
+
+    def leg_in(self, employee_id, event_id):
+        return (self.legs_in.get(employee_id) or {}).get(event_id or "")
+
+    def leg_in_by_env(self, employee_id, env_id):
+        for event_id, value in (self.legs_in.get(employee_id) or {}).items():
+            if value.get("env") == env_id:
+                return event_id, value
+        return None, None
 
     def hint(self, employee_id, event_id):
         value = (self.questions.get(employee_id) or {}).get(event_id or "")
@@ -218,13 +258,18 @@ class State(object):
                     hints[event_id] = {"env": value, "at": iso(now)}   # an R4a entry: kept, dated from now
                 elif value.get("at", "") < cutoff:
                     del hints[event_id]
+        for home, legs in self.legs_in.items():
+            for event_id, value in list(legs.items()):
+                if value.get("at", "") < cutoff:
+                    del legs[event_id]
 
     def save(self):
         folder = os.path.dirname(os.path.abspath(self.path))
         fd, tmp = tempfile.mkstemp(prefix=".relay-client-", dir=folder)
         try:
             with os.fdopen(fd, "w", encoding="utf-8") as handle:
-                json.dump({"questions": self.questions, "inflight": self.inflight}, handle, sort_keys=True)
+                json.dump({"questions": self.questions, "inflight": self.inflight, "legs": self.legs,
+                           "legs_in": self.legs_in}, handle, sort_keys=True)
             os.chmod(tmp, 0o600)
             os.replace(tmp, self.path)
         except BaseException:
@@ -274,6 +319,15 @@ def envelope(row, hint, to=None):
     return env
 
 
+def team_envelope(env_id, sender, to, step, project, ask, leg, body, created_at, level=None):
+    """Team ask T2: a `team` envelope (relay README): one step on a leg, never an inbox event."""
+    env = {"v": 1, "id": env_id, "from": sender, "to": to, "kind": "team", "sent_at": sent_at(created_at),
+           "body": body, "team_ask": {"step": step, "project": project, "ask": ask, "leg": leg}}
+    if level and level != "normal":
+        env["level"] = level
+    return env
+
+
 # ---- the client -----------------------------------------------------------------------------------------------
 
 class Home(object):
@@ -282,9 +336,10 @@ class Home(object):
 
 
 class RelayClient(object):
-    def __init__(self, tenant, homes, transport, state, aliases=None, clock=None):
+    def __init__(self, tenant, homes, transport, state, aliases=None, clock=None, remote_members=None):
         self.tenant, self.homes, self.transport, self.state = tenant, homes, transport, state
         self.aliases = dict(aliases or {})
+        self.remote_members = list(remote_members or [])
         self.clock = clock or utcnow
         self.report = []
         self.unsettled = {}
@@ -303,8 +358,11 @@ class RelayClient(object):
         for name, target in aliases.items():
             if not EMPLOYEE_RE.fullmatch(target or ""):
                 raise ConfigError("alias %r must name an employee ID" % name)
+        remote = cfg.get("remote_members") or []
+        if not isinstance(remote, list) or not all(isinstance(m, str) and EMPLOYEE_RE.fullmatch(m) for m in remote):
+            raise ConfigError("remote_members must list employee IDs")
         return cls(cfg["tenant"], homes, transport or HttpTransport(cfg["server"]), State(cfg["state"]),
-                   aliases=aliases)
+                   aliases=aliases, remote_members=remote)
 
     def note(self, home, what, **fields):
         self.report.append(dict(fields, home=home.employee_id, what=what))
@@ -336,6 +394,7 @@ class RelayClient(object):
             self.poll(home, features)
             self.inbound(home, features)
             self.outbound(home, features)
+            self.team_out(home, features)
         self.state.prune(self.clock())
         self.state.save()
         return self.report
@@ -343,6 +402,8 @@ class RelayClient(object):
     def receipt(self, kind, message_id, event_id):
         if kind == "hop":
             return "relay:%s:hop:%s" % (self.tenant, message_id)   # a hop is no inbox event (contract §4.1)
+        if not event_id:
+            return "relay:%s:team:%s" % (self.tenant, message_id)  # a team step recorded in the asker's ledger
         return "relay:%s:%s" % (self.tenant, event_id)
 
     def statuses(self, home, ids):
@@ -499,7 +560,12 @@ class RelayClient(object):
                     self.refuse(home, mid, "needs_routed_to")  # its answer could never be correlated (F2)
                     continue
                 routed_to = to
-            env = envelope(claimed, self.state.hint(home.employee_id, claimed.get("in_reply_to")), to=to)
+            env = self.team_reply(home, claimed, to)
+            if env == "unknown_leg":
+                self.refuse(home, mid, "unknown_leg")
+                continue
+            if env is None:
+                env = envelope(claimed, self.state.hint(home.employee_id, claimed.get("in_reply_to")), to=to)
             try:
                 status, body = self.transport.request("POST", "/v1/send", home.token, lines=[env])
             except TransportDown as exc:
@@ -513,7 +579,7 @@ class RelayClient(object):
                 continue
             result = (body or {}).get("results", [{}])[0] if status == 200 else {}
             if result.get("result") in ("accepted", "duplicate"):
-                entry = {"home": home.employee_id, "claimed_at": iso(self.clock()), "kind": claimed.get("kind")}
+                entry = {"home": home.employee_id, "claimed_at": iso(self.clock()), "kind": env["kind"]}
                 if claimed.get("question_id"):
                     entry["question_id"] = claimed["question_id"]
                 if routed_to:
@@ -590,7 +656,21 @@ class RelayClient(object):
                 if ack:
                     acks.append(ack)
                 continue
+            if env.get("kind") == "team" or env.get("team_ask"):
+                if "team_ask" not in features:
+                    # A leg this home can't pass, or a step it can't record: the asker counts it leg_failed.
+                    acks.append({"id": env["id"], "result": "rejected", "error": "team_ask_unsupported"})
+                    self.note(home, "team_ask_unsupported", envelope=env["id"])
+                    continue
+                if env.get("kind") == "team":
+                    ack = self.inbound_team(home, env)
+                    if ack:
+                        acks.append(ack)
+                    continue
             line = self.feed_line(env)
+            if env.get("team_ask"):
+                line["team_ask"] = {"project": env["team_ask"]["project"], "ask": env["team_ask"]["ask"],
+                                    "asker": env["from"]}
             rows = home.channel.inbound([line])
             row = rows[0] if rows else {}
             code = (row.get("error") or {}).get("code")
@@ -612,6 +692,11 @@ class RelayClient(object):
                 acks.append(ack)
                 if env.get("kind") == "question":
                     questions[row["event_id"]] = {"env": env["id"], "at": iso(self.clock())}
+                if env.get("team_ask"):
+                    self.state.legs_in.setdefault(home.employee_id, {})[row["event_id"]] = {
+                        "env": env["id"], "asker": env["from"], "project": env["team_ask"]["project"],
+                        "ask": env["team_ask"]["ask"], "at": iso(self.clock())}
+                    self.note(home, "leg_fed", envelope=env["id"])
             elif row.get("result") == "rejected":
                 acks.append({"id": env["id"], "result": "rejected",
                              "error": code if code and ERROR_RE.fullmatch(code) else "rejected"})
@@ -657,6 +742,180 @@ class RelayClient(object):
             return True
         return any(item.get("question_id") == question_id and item["home"] == home.employee_id
                    for item in self.state.inflight.values())
+
+    # -- team asks across hosts (T2; synthetic feature team_ask) ---------------------------------------------
+
+    def team_reply(self, home, claimed, to):
+        """Member side: a `team` envelope for a pending row that answers or passes a leg fed here; None for any
+        other row; "unknown_leg" for a pass whose leg this client doesn't know (it must never go out as text)."""
+        leg = self.state.leg_in(home.employee_id, claimed.get("in_reply_to"))
+        kind = claimed.get("kind")
+        if kind == "team_pass":
+            if leg is None or leg["asker"] != to:
+                return "unknown_leg"
+            step = "pass"
+        elif kind == "message" and leg is not None and leg["asker"] == to:
+            step = "answer"            # condition a: a text reply to a leg is always an answer
+        else:
+            return None
+        return team_envelope(claimed["message_id"], home.employee_id, to, step, leg["project"], leg["ask"],
+                             leg["env"], claimed["body"], claimed["created_at"], claimed.get("level"))
+
+    def inbound_team(self, home, env):
+        """A `team` envelope to this home: answer/pass from a member on its leg (asker side), or handled from the
+        asker (member side). Returns the relay ack."""
+        team = env["team_ask"]
+        reject = lambda code: {"id": env["id"], "result": "rejected",
+                               "error": code if isinstance(code, str) and ERROR_RE.fullmatch(code) else "rejected"}
+        if team["step"] == "handled":
+            event_id, leg = self.state.leg_in_by_env(home.employee_id, team["leg"])
+            if leg is None or leg["asker"] != env["from"]:
+                # Only the asker that sent the leg may stand it down.
+                self.note(home, "handled_refused", envelope=env["id"], leg=team["leg"])
+                return reject("unknown_leg")
+            row = home.channel.leg_handled("relay:" + self.tenant, team["leg"])
+            if row.get("result") in ("settled", "late"):
+                self.note(home, "leg_" + row["result"], envelope=env["id"], leg=team["leg"])
+                return {"id": env["id"], "result": "accepted"}
+            code = (row.get("error") or {}).get("code")
+            self.note(home, "handled_rejected", envelope=env["id"], error=code)
+            return reject("unknown_leg" if code == "unknown_message" else code)
+        line = {"v": 1, "project": team["project"], "ask": team["ask"], "member": env["from"], "kind": team["step"]}
+        line["body" if team["step"] == "answer" else "reason"] = env["body"]
+        rows = home.channel.ask_in([line])
+        row = rows[0] if rows else {}
+        result = row.get("result")
+        if result in ("recorded", "duplicate"):
+            self.note(home, "team_%s_%s" % (team["step"], result), envelope=env["id"])
+            return {"id": env["id"], "result": "accepted"}
+        if result == "late":
+            if team["step"] != "answer":
+                self.note(home, "team_pass_late", envelope=env["id"])
+                return {"id": env["id"], "result": "accepted"}
+            # The ask had already ended: the answer text still reaches the asker, as a plain message.
+            fed = home.channel.inbound([self.feed_line(env)])
+            fed = fed[0] if fed else {}
+            if fed.get("result") in ("accepted", "duplicate") and fed.get("event_id"):
+                self.note(home, "team_answer_late", envelope=env["id"])
+                return {"id": env["id"], "result": fed["result"], "event_id": fed["event_id"], "plain": True}
+            return reject((fed.get("error") or {}).get("code"))
+        code = (row.get("error") or {}).get("code")
+        self.note(home, "team_%s_rejected" % team["step"], envelope=env["id"], error=code)
+        return reject(code)
+
+    def leg_id(self, home, project, ask, member, what):
+        """Deterministic envelope id per (asker home, ask, member, step): a resend after a crash is a relay duplicate,
+        never a second leg."""
+        key = "\x1f".join((self.tenant, home.employee_id, project, ask, member, what)).encode("utf-8")
+        return "message-" + hashlib.sha256(key).hexdigest()[:32]
+
+    def send_env(self, home, env):
+        """("sent", None) | ("refused", error) | ("down", None). Ids are deterministic, so "down" is retried as is."""
+        try:
+            status, body = self.transport.request("POST", "/v1/send", home.token, lines=[env])
+        except TransportDown:
+            return "down", None
+        result = (body or {}).get("results", [{}])[0] if status == 200 else {}
+        if result.get("result") in ("accepted", "duplicate"):
+            return "sent", None
+        if status != 200 or result.get("retry"):
+            return "down", None
+        return "refused", result.get("error") or "rejected"
+
+    def team_out(self, home, features):
+        """Asker side, after outbound: poll sent legs, then send each new leg and stand down each ended one."""
+        if "team_ask" not in features or not self.remote_members:
+            return
+        self.poll_legs(home)
+        try:
+            lines = home.channel.asks_out(self.remote_members)
+        except ConfigError as exc:
+            self.note(home, "asks_out_failed", error=str(exc))
+            return
+        for line in lines:
+            if line.get("member") not in self.remote_members:
+                continue      # never send an ask to anyone this client wasn't told to route (condition b)
+            if line.get("ended"):
+                self.stand_down(home, line)
+            else:
+                self.send_leg(home, line)
+
+    def leg_line(self, line, **extra):
+        return dict({"v": 1, "project": line["project"], "ask": line["ask"], "member": line["member"]}, **extra)
+
+    def send_leg(self, home, line):
+        env_id = self.leg_id(home, line["project"], line["ask"], line["member"], "leg")
+        env = {"v": 1, "id": env_id, "from": home.employee_id, "to": line["member"], "kind": "message",
+               "sent_at": sent_at(line["at"]), "body": line["body"],
+               "team_ask": {"project": line["project"], "ask": line["ask"]}}
+        if line.get("level") and line["level"] != "normal":
+            env["level"] = line["level"]
+        state, error = self.send_env(home, env)
+        if state == "down":
+            self.note(home, "leg_send_down", envelope=env_id)
+            return
+        rows = home.channel.ask_leg([self.leg_line(line, envelope_id=env_id)])
+        result = (rows[0] if rows else {}).get("result")
+        if result == "final":
+            # The ask ended between asks-out and now: stand the just-sent leg down at once.
+            self.note(home, "leg_final", envelope=env_id)
+            if state == "sent":
+                self.send_env(home, team_envelope(self.leg_id(home, line["project"], line["ask"], line["member"],
+                                                              "handled"), home.employee_id, line["member"],
+                                                  "handled", line["project"], line["ask"], env_id, "", iso(self.clock())))
+            return
+        if result not in ("recorded", "duplicate"):
+            self.note(home, "leg_record_refused", envelope=env_id, error=(rows[0] if rows else {}).get("error"))
+            return
+        if state == "refused":
+            # c-b: a leg the relay won't carry counts as the member's pass (leg_failed).
+            self.ask_failed(home, line, env_id, error)
+            return
+        self.state.legs[env_id] = {"home": home.employee_id, "project": line["project"], "ask": line["ask"],
+                                   "member": line["member"], "at": iso(self.clock())}
+        self.state.save()     # recorded in the ledger: keep polling it even if this pass dies
+        self.note(home, "leg_sent", envelope=env_id)
+
+    def ask_failed(self, home, leg, env_id, why):
+        rows = home.channel.ask_in([self.leg_line(leg, kind="failed")])
+        result = (rows[0] if rows else {}).get("result")
+        self.note(home, "leg_failed", envelope=env_id, relay=why, result=result)
+        return result in ("recorded", "duplicate", "late")
+
+    def stand_down(self, home, line):
+        leg = line.get("envelope")
+        if leg:
+            env = team_envelope(self.leg_id(home, line["project"], line["ask"], line["member"], "handled"),
+                                home.employee_id, line["member"], "handled", line["project"], line["ask"], leg, "",
+                                iso(self.clock()))
+            state, error = self.send_env(home, env)
+            if state == "down":
+                self.note(home, "handled_send_down", envelope=env["id"])
+                return
+            if state == "refused":
+                self.note(home, "handled_refused_by_relay", envelope=env["id"], error=error)
+        rows = home.channel.ask_leg([self.leg_line(line, handled=True)])
+        self.state.legs.pop(leg, None)
+        self.note(home, "leg_stood_down", leg=leg, result=(rows[0] if rows else {}).get("result"))
+
+    def poll_legs(self, home):
+        mine = sorted((env_id, leg) for env_id, leg in self.state.legs.items() if leg["home"] == home.employee_id)
+        if not mine:
+            return
+        try:
+            found = self.statuses(home, [env_id for env_id, _ in mine])
+        except TransportDown:
+            return
+        for env_id, leg in mine:
+            state = (found.get(env_id) or {}).get("state", "unknown")
+            if state == "acked":
+                self.state.legs.pop(env_id)
+            elif state in ("rejected", "expired"):
+                if self.ask_failed(home, leg, env_id, state):
+                    self.state.legs.pop(env_id)
+            elif state == "unknown":
+                self.note(home, "leg_status_unknown", envelope=env_id)
+                self.state.legs.pop(env_id)
 
     def feed_line(self, env):
         line = {"v": 1, "kind": "message", "external_id": env["id"], "occurred_at": env["sent_at"],
