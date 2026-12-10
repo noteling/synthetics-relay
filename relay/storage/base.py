@@ -84,6 +84,17 @@ class Storage(object):
     def touch(self, token_id, at):
         raise NotImplementedError
 
+    # ---- migrate-legacy (P0 r1 §8, S6; operator only) -------------------------------------------------
+    def import_tenant(self, bundle, resume=False):
+        """Copy one legacy tenant (relay/legacy.py read(): tenant, tokens, routes, envelopes, questions, counters) in
+        one transaction, keeping ids, token hashes (issued tokens keep working), times and states. A tenant already
+        present is refused (ValueError) unless resume, which inserts only the rows still missing."""
+        raise NotImplementedError
+
+    def table_counts(self, tenant_id):
+        """{tokens, routes, envelopes, questions, counters}: this tenant's row counts (migrate-legacy compares them)."""
+        raise NotImplementedError
+
     # ---- routes (fail closed: no route, no delivery) ------------------------------------------------
     def add_route(self, tenant_id, sender, recipient, both=False):
         raise NotImplementedError

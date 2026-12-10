@@ -203,6 +203,65 @@ class SqliteStorage(tenancy.Control, Storage):
     def _delete_tenant_rows(self, conn, tenant_id):
         for table in TENANT_TABLES:
             conn.execute("DELETE FROM %s WHERE tenant_id = ?" % table, (tenant_id,))
+        # e7: the tenant's tokens go next, and their rate buckets with them.
+        conn.execute("DELETE FROM rate_buckets WHERE token_id IN (SELECT id FROM tokens WHERE tenant_id = ?)",
+                     (tenant_id,))
+
+    # ---- migrate-legacy (S6) --------------------------------------------------------------------
+    def import_tenant(self, bundle, resume=False):
+        tenant = bundle["tenant"]
+        t = tenant["id"]
+        if not TENANT_ID_RE.fullmatch(t or ""):
+            raise ValueError("bad tenant id")
+        conn = self.conn
+        # ON CONFLICT DO NOTHING skips only rows already here (resume); OR IGNORE would also drop a row that breaks
+        # NOT NULL without a word.
+        conn.execute("BEGIN IMMEDIATE")
+        try:
+            if conn.execute("SELECT 1 FROM tenants WHERE id = ?", (t,)).fetchone() and not resume:
+                raise ValueError("tenant %s is already here; run again with --resume to copy only what is missing" % t)
+            conn.execute("INSERT INTO tenants (id, name, created_at, disabled_at) VALUES (?, ?, ?, ?) "
+                         "ON CONFLICT DO NOTHING",
+                         (t, tenant["name"], tenant["created_at"], tenant["disabled_at"]))
+            for k in bundle["tokens"]:
+                conn.execute("INSERT INTO tokens (id, tenant_id, kind, source_label, host, sha256, created_at, "
+                             "revoked_at, last_used_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT DO NOTHING",
+                             (k["id"], t, k["kind"], k["source_label"], k["host"], k["sha256"], k["created_at"],
+                              k["revoked_at"], k["last_used_at"]))
+            for r in bundle["routes"]:
+                conn.execute("INSERT INTO routes (tenant_id, sender, recipient, created_at) VALUES (?, ?, ?, ?) "
+                             "ON CONFLICT DO NOTHING",
+                             (t, r["sender"], r["recipient"], r["created_at"]))
+            for e in bundle["envelopes"]:
+                conn.execute(
+                    "INSERT INTO envelopes (tenant_id, id, sender, recipient, kind, payload_sha256, meta, body, "
+                    "answers, correlated, answers_envelope, state, created_at, fetched_at, done_at, event_id, error, "
+                    "late_reply) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT DO NOTHING",
+                    (t, e["id"], e["sender"], e["recipient"], e["kind"], e["payload_sha256"], e["meta"], e["body"],
+                     e["answers"], e["correlated"], e["answers_envelope"], e["state"], e["created_at"],
+                     e["fetched_at"], e["done_at"], e["event_id"], e["error"], e["late_reply"] or 0))
+            for q in bundle["questions"]:
+                conn.execute("INSERT INTO questions (tenant_id, envelope_id, asker, recipient, question_id, "
+                             "state, created_at) VALUES (?, ?, ?, ?, ?, ?, ?) ON CONFLICT DO NOTHING",
+                             (t, q["envelope_id"], q["asker"], q["recipient"], q["question_id"], q["state"],
+                              q["created_at"]))
+            for c in bundle["counters"]:
+                conn.execute("INSERT INTO counters (tenant_id, employee, name, n) VALUES (?, ?, ?, ?) "
+                             "ON CONFLICT DO NOTHING",
+                             (t, c["employee"], c["name"], c["n"]))
+            conn.execute("COMMIT")
+        except BaseException:
+            conn.execute("ROLLBACK")
+            raise
+
+    def table_counts(self, tenant_id):
+        self._known_tenant(tenant_id)
+        out = {}
+        for name, table in (("tokens", "tokens"), ("routes", "routes"), ("envelopes", "envelopes"),
+                            ("questions", "questions"), ("counters", "counters")):
+            out[name] = self.conn.execute("SELECT COUNT(*) FROM %s WHERE tenant_id = ?" % table,
+                                          (tenant_id,)).fetchone()[0]
+        return out
 
     def _forget_bodies(self):
         """Deleted bodies are zeroed in the main file (secure_delete); a checkpoint also drops old WAL frames."""
@@ -315,6 +374,9 @@ class SqliteTenant(TenantView):
                         "AND done_at <= ?", (t, format_ts(now - timedelta(days=days)))).rowcount
                     self.conn.execute("DELETE FROM questions WHERE tenant_id = ? AND envelope_id NOT IN "
                                       "(SELECT id FROM envelopes WHERE tenant_id = ?)", (t, t))
+                # e7: a revoked token never takes from its bucket again.
+                self.conn.execute("DELETE FROM rate_buckets WHERE token_id IN (SELECT id FROM tokens WHERE "
+                                  "tenant_id = ? AND revoked_at IS NOT NULL)", (t,))
             self._commit()
         except BaseException:
             self._rollback()
