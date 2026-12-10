@@ -174,12 +174,16 @@ class Channel(object):
             raise ConfigError("channel uncertain failed (exit %s): %s" % (code, rows[:1]))
         return rows
 
-    def reconcile(self, message_id, outcome, receipt=None, routed_to=None):
+    def reconcile(self, message_id, outcome, receipt=None, routed_to=None, final=False, note=None):
         args = ["--message", message_id, "--outcome", outcome, "--by", "relay-client"]
         if receipt:
             args += ["--receipt", receipt]
         if routed_to:
             args += ["--routed-to", routed_to]    # synthetic #188, feature reconcile.routed_to
+        if final:
+            args += ["--final"]                   # S5 / issue #12, feature reconcile.final
+        if note:
+            args += ["--note", note]
         code, rows = self.call("reconcile", *args)
         return rows[0] if rows else {"result": "rejected", "error": {"code": "exit_%s" % code}}
 
@@ -325,10 +329,11 @@ class RelayClient(object):
         """Per home: reconcile uncertain rows, poll sent ones (so a question's delivery is recorded before a hop for
         it is fed), feed the inbox, then send what is pending."""
         self.report = []
+        self.final_unsupported = set()
         for home in self.homes:
             features = home.channel.features()
             self.reconcile(home, features)
-            self.poll(home)
+            self.poll(home, features)
             self.inbound(home, features)
             self.outbound(home, features)
         self.state.prune(self.clock())
@@ -352,11 +357,43 @@ class RelayClient(object):
                 out[item.get("id")] = item
         return out
 
+    # -- final failures (S5, issue #12) ---------------------------------------------------------------------
+
+    @staticmethod
+    def final_note(state, error=None):
+        """The reason a relay state means "never deliverable": expired or rejected (None for any other state)."""
+        if state not in ("expired", "rejected"):
+            return None
+        return "relay %s%s" % (state, ": %s" % error if error and isinstance(error, str) else "")
+
+    def has_final(self, home, features):
+        """True when this home's Synthetics has `reconcile.final`; else `reconcile_final_unsupported`, once per home
+        per pass, and the caller keeps today's behaviour (the row returns to pending, no notice)."""
+        if "reconcile.final" in features:
+            return True
+        if home.employee_id not in self.final_unsupported:
+            self.final_unsupported.add(home.employee_id)
+            self.note(home, "reconcile_final_unsupported")
+        return False
+
+    def notify_final(self, home, mid, note, features):
+        """After a non-retryable `failed` ack (already final in the home), add the sender's one notice with
+        `reconcile --final` (allowed from failed; a repeat is a duplicate and never notifies twice)."""
+        if not self.has_final(home, features):
+            return
+        result = home.channel.reconcile(mid, "failed", final=True, note=note)
+        if result.get("result") in ("recorded", "duplicate"):
+            self.note(home, "failed_final", message_id=mid)
+        else:
+            self.note(home, "reconcile_refused", message_id=mid, error=result.get("error"))
+
     # -- reconcile (R4b) -----------------------------------------------------------------------------------
 
     def reconcile(self, home, features=()):
-        """The only way out of `uncertain` (contract §4): acked -> delivered with the relay receipt; rejected,
-        expired or unknown -> failed, which returns the row to pending; stored/fetched -> left uncertain.
+        """The only way out of `uncertain` (contract §4): acked -> delivered with the relay receipt; rejected or
+        expired -> failed --final (S5, issue #12: never resent, one notice to the sender; on a Synthetics without
+        `reconcile.final`, plain failed as before); unknown -> failed, which returns the row to pending;
+        stored/fetched -> left uncertain.
 
         An alias-addressed question reconciled delivered gets routed_to (synthetic #188), re-resolved from the
         row's own `to` and never from inflight state, which the lease path and this method both drop (Vesper's
@@ -388,7 +425,9 @@ class RelayClient(object):
                                                 routed_to=routed_to)
                 outcome = "unrouted" if unrouted else "delivered"
             elif state in ("rejected", "expired", "unknown"):
-                result = home.channel.reconcile(mid, "failed")
+                note = self.final_note(state, item.get("error"))
+                final = note is not None and self.has_final(home, features)
+                result = home.channel.reconcile(mid, "failed", final=final, note=note if final else None)
                 outcome = "failed"
             else:
                 self.note(home, "uncertain_waiting", message_id=mid, relay_state=state)
@@ -397,7 +436,8 @@ class RelayClient(object):
                 unsettled.discard(row.get("question_id"))
                 if outcome == "unrouted":
                     self.note(home, "reconciled_delivered", message_id=mid, relay_state=state)
-                self.note(home, "reconciled_" + outcome, message_id=mid, relay_state=state)
+                extra = {"final": final} if outcome == "failed" else {}
+                self.note(home, "reconciled_" + outcome, message_id=mid, relay_state=state, **extra)
             else:
                 self.note(home, "reconcile_refused", message_id=mid, error=result.get("error"))
 
@@ -482,11 +522,14 @@ class RelayClient(object):
                 self.note(home, "sent", message_id=mid)
             else:
                 error = result.get("error") or "http_%d" % status
-                home.channel.ack([{"v": 1, "message_id": mid, "outcome": "failed",
-                                   "retryable": bool(result.get("retry")), "detail": {"relay_error": error}}])
+                retryable = bool(result.get("retry"))
+                rows = home.channel.ack([{"v": 1, "message_id": mid, "outcome": "failed",
+                                          "retryable": retryable, "detail": {"relay_error": error}}])
                 self.note(home, "send_rejected", message_id=mid, error=error)
+                if not retryable and status == 200 and rows and rows[0].get("result") in ("recorded", "duplicate"):
+                    self.notify_final(home, mid, "relay refused the send: %s" % error, features)
 
-    def poll(self, home):
+    def poll(self, home, features=()):
         mine = sorted((mid, item) for mid, item in self.state.inflight.items() if item["home"] == home.employee_id)
         if not mine:
             return
@@ -518,6 +561,9 @@ class RelayClient(object):
             if rows and rows[0].get("result") in ("recorded", "duplicate"):
                 self.note(home, "uncertain_stored" if ack["outcome"] == "uncertain" else "acked_" + ack["outcome"],
                           message_id=mid)
+                note = self.final_note(state, item.get("error")) if ack["outcome"] == "failed" else None
+                if note is not None:
+                    self.notify_final(home, mid, note, features)
             else:
                 # e.g. the claim lapsed into uncertain: reconcile takes it on the next pass.
                 self.note(home, "ack_refused", message_id=mid, rows=rows)
