@@ -80,5 +80,6 @@ python -m relay --data DIR route add T FROM TO [--both] | route remove T FROM TO
 python -m relay --data DIR sweep
 python -m relay --data DIR serve --public-url https://... [--host H --port P]   # refuses non-https unless --insecure-dev
 ```
-Deploy (container), every command, token handling, expiry and tenant deletion: `docs/operating.md` (R2).
+Deploy (one box with SQLite, or several copies on Postgres), every command, scheduled jobs, token handling,
+expiry, retention, tenant deletion and moving a pre-r1 data directory (`migrate-legacy`): `docs/operating.md`.
 Tenancy is vendored from synthetics-telemetry (`relay/tenancy.py`, pin and differences in `relay/TELEMETRY_PIN`).

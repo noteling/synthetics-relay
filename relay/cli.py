@@ -203,6 +203,40 @@ def cmd_migrate(args, out, stdin):
     print("schema version %d" % version, file=out)
 
 
+def cmd_migrate_legacy(args, out, stdin):
+    """P0 r1 §8 (S6): copy the pre-r1 layout in --from (control.sqlite3, tenants/<id>.sqlite3) into this relay's
+    database (--data or --pg-conninfo-file, at the current schema: run `migrate` first on Postgres). Per tenant, one
+    transaction; prints `tenant table legacy new` for every table and exits non-zero on any difference. A tenant
+    already here is refused unless --resume. The legacy files are only read."""
+    from . import legacy
+    source = os.path.realpath(args.source)
+    if args.data and os.path.realpath(args.data) == source:
+        raise SystemExit("%s: --data must be a new directory, not the legacy one (it is only read)" % args.cmd_name)
+    try:
+        bundles = legacy.read(source, only=args.tenant)
+    except (legacy.LegacyError, OSError) as exc:
+        raise SystemExit("%s: %s" % (args.cmd_name, exc))
+    control = _control(args)
+    bad = []
+    try:
+        for bundle in bundles:
+            tenant_id = bundle["tenant"]["id"]
+            try:
+                control.import_tenant(bundle, resume=args.resume)
+            except (ValueError, PermissionError) as exc:
+                raise SystemExit("%s: %s" % (args.cmd_name, exc))
+            have = control.table_counts(tenant_id)
+            for table, n in legacy.counts(bundle).items():
+                print("%s\t%s\tlegacy %d\tnew %d" % (tenant_id, table, n, have[table]), file=out)
+                if n != have[table]:
+                    bad.append("%s %s" % (tenant_id, table))
+    finally:
+        control.close()
+    if bad:
+        raise SystemExit("%s: counts differ for %s" % (args.cmd_name, ", ".join(bad)))
+    print("migrated %d tenant(s)" % len(bundles), file=out)
+
+
 def serve_check(public_url, insecure_dev):
     """The deploy rule (as telemetry): bodies travel only over TLS, so a public URL that is not https is refused
     unless --insecure-dev."""
@@ -302,6 +336,12 @@ def parser():
     t.set_defaults(func=cmd_sweep, cmd_name="sweep")
     t = sub.add_parser("migrate", help="create or upgrade the database schema (versioned migrations)")
     t.set_defaults(func=cmd_migrate, cmd_name="migrate")
+    t = sub.add_parser("migrate-legacy", help="copy a pre-r1 data directory (control.sqlite3, tenants/) into this "
+                       "relay's database; the legacy files are only read")
+    t.add_argument("--from", dest="source", required=True, help="the legacy data directory")
+    t.add_argument("--tenant", help="copy only this tenant")
+    t.add_argument("--resume", action="store_true", help="complete a tenant already (partly) copied")
+    t.set_defaults(func=cmd_migrate_legacy, cmd_name="migrate-legacy")
     t = sub.add_parser("serve"); t.add_argument("--host", default="127.0.0.1"); t.add_argument("--port", type=int,
                                                                                                default=8080)
     t.add_argument("--public-url", help="https URL clients use (or RELAY_PUBLIC_URL)")
