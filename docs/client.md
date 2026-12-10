@@ -106,9 +106,30 @@ pass and its own next pass. Between passes (your timer's interval) a member on a
 session on an ask someone else answered. Only the first answer is recorded; a later one reaches the asker as a plain
 message.
 
+**Who's on it across hosts (claim C2; synthetic feature `request_claim`).** Config `claims_via` names the company's
+claims coordinator (an employee ID; unset means no hop) and `claim_wait_seconds` (60-86400, default 600) how long a
+held follow-up waits for its answer. Each pass, for each home with the feature:
+- `channel claims-via` tells the home who coordinates (`--none` when unset).
+- Member side, after outbound: `channel claims-out` lists the follow-ups waiting; each gets one `claim` envelope to the
+  coordinator (deterministic id per row, so a resend is a relay duplicate), kept in state `claims`. With no answer
+  within the wait, or when the relay refuses the claim (for example `not_routed`), or when `claims_via` is unset,
+  the row is released through `channel claim-result` `unconfirmed`.
+- A coordinator whose claim timed out is **known silent** (state `claims_silent`, kept across restarts; a host
+  asleep for hours is normal). While it is, each new row still sends its claim but is released at once
+  (`claim_unconfirmed_silent`), so replies don't each wait `claim_wait_seconds`. The first answer from that
+  coordinator, even a late one, ends the silence (`claim_coordinator_back`) and rows wait for answers again.
+- Coordinator side, inbound: a `claim` to a home that is not the configured coordinator is rejected
+  `not_coordinator`. Otherwise `channel claim-in` (claimant = the envelope's `from`, which the relay authenticated)
+  answers granted or held_by, which goes back as a `claim` envelope (deterministic id per claim). If that send is
+  down, the claim is left unacked and asked again after its lease.
+- Member side, inbound: an answer from anyone but the coordinator the claim went to is rejected `not_coordinator`,
+  and one for a claim this client didn't send (or already released) `unknown_claim`. Otherwise it goes to
+  `channel claim-result`; `granted` rows are sent by the next outbound, `held_by` rows are cancelled in the home.
+- A home without the feature rejects a `claim` envelope `claim_unsupported`.
+
 **State.** The client keeps `inflight` (sent rows within their lease) and a hint map of inbound question events
 used only to fill a reply's `answers` hint, the legs it sent and is still polling (`legs`) and the legs fed to each
-member here (`legs_in`). Hints and `legs_in` entries older than 7 days (the relay's question expiry) are pruned on
+member here (`legs_in`), the claims it sent and is waiting on (`claims`), and a silent coordinator (`claims_silent`). Hints and `legs_in` entries older than 7 days (the relay's question expiry) are pruned on
 every pass.
 
 Known limits:
