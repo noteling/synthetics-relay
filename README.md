@@ -82,6 +82,19 @@ remote member's claim on a team-ask leg to the asker: `ref` = the leg's envelope
 Retention: unacked mail expires after 7 days (body deleted). Metadata and payload hash are kept 30 days after
 ack, reject or expiry, then purged. Bodies are deleted with `secure_delete` and a WAL checkpoint.
 
+### Trust: what counts as a human's words (storage P4c)
+In project memory, only a human's own words can ground an intent. A message an employee captures and sends through
+its token is judged by that employee (role `other`), whatever role it claims, because the relay cannot see the
+channel it came from. The owner can change that for one employee in one project: `company vouch TENANT P X --by
+LABEL` says "X's authenticated captures in P are the human's words". From then on the server stamps each
+authenticated capture that X's token sends through the ingest route claiming role human with `vouched_by` (the
+vouch's id), and it counts as human, shown as "vouched by owner grant". Nothing else is vouched: another employee,
+another project, an unauthenticated capture, a plain append, or a `vouched_by` a client sends (the server drops it).
+A vouch is the owner's trust in X's home and its channels: a home that lies about a message's sender or channel can
+then put words in a human's mouth. Grant it only to employees whose computers you control. `company unvouch` stops
+future stamps only; sources already stamped stay human, and `redact` is the remedy for them. Only the owner login
+vouches; no token can, and the relay copies' login can't write an owner entry.
+
 ### Operator CLI
 ```
 python -m relay --data DIR tenant add NAME | tenant list | tenant disable T

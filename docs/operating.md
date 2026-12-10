@@ -234,10 +234,18 @@ commands, with the owner file:
   records `verified_on`. The relay records `verified_on` as the owner's assertion and does not re-check it. The
   owner_setup preset and a session's `worker.defaults` policy are refused here: a company has no single owner
   computer, and the relay can't see a computer's workers.
+- `company vouch TENANT P EMPLOYEE --by LABEL [--note TEXT]`, `company unvouch TENANT P EMPLOYEE --by LABEL`,
+  `company vouches TENANT` (storage P4c): the owner's grant that EMPLOYEE's authenticated captures claiming role
+  human, sent through its token's ingest route in project P, count as human sources. Each is a company-log entry
+  (`vouch`, or a `retract` of it) written as `operator:LABEL`, plus an audit row (`vouch_on` / `vouch_off`) in the
+  same transaction. The stamp is fixed at ingest: unvouching stops future stamps, and `redact` removes past sources.
+  See the README's trust paragraph before granting one.
 A home is refused company mode while its computer's own `company/memory.sqlite3` holds entries, until
 `projects push` (storage P4d) can move them; until then the owner re-enters people with `company append`.
-`relay_app` can add to the log (that is how sessions write), so the author of an entry, not the database role,
-is what marks it as the owner's: guard the relay copies' login as you guard the owner file.
+`relay_app` can add to the log (that is how sessions write). Since engine migration 2 (storage P4c, `project
+migrate` reports schema version 2) the database refuses it an entry authored `operator:*`, so owner entries come
+only from the owner login. The server still writes captures' `via` and `vouched_by` stamps as relay_app: guard the
+relay copies' login as you guard the owner file.
 
 ## Acceptance: several copies, one killed (P0 r1 S4)
 `scripts/acceptance.py` checks the promise of §3.5 (no loss, no duplicates) with real `serve` copies:
