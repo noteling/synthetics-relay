@@ -49,6 +49,20 @@ def post(topic="t", body="b"):
     return {"kind": "post", "body": {"topic": topic, "body": body}}
 
 
+def capture(home, text="please build it", src="fieldpost", role="human", via=None):
+    cap = {"mode": "tag", "binding_id": None}
+    if via is not None:
+        cap["via"] = via
+    return {"kind": "source", "bytes": text,
+            "body": {"origin": {"home": home, "event_id": "event-x", "source": src, "role": role, "sender": "david",
+                                "auth": {"channel": "fieldpost"}}, "capture": cap, "quote_source": "event"}}
+
+
+def claim(src_id):
+    return {"kind": "intent", "body": {"title": "Build it", "claims": [{"cid": "c1", "text": "build it"}],
+                                       "sources": [src_id]}}
+
+
 def jcall(app, method, path, token=None, body=None, query="", raw=None, ctype="application/json"):
     data = raw if raw is not None else (json.dumps(body).encode("utf-8") if body is not None else b"")
     environ = {
@@ -111,8 +125,8 @@ class Pin(unittest.TestCase):
     def test_shipped_pin_parses(self):
         commit, files = projects.read_pin()
         self.assertRegex(commit, r"^[0-9a-f]{40}$")
-        self.assertEqual(sorted(files), ["synthetics/projects.py", "synthetics/projectservice.py",
-                                         "synthetics/projectstore/postgres.py"])
+        self.assertEqual(sorted(files), ["synthetics/projectlog.py", "synthetics/projects.py",
+                                         "synthetics/projectservice.py", "synthetics/projectstore/postgres.py"])
         for digest in files.values():
             self.assertRegex(digest, r"^[0-9a-f]{64}$")
 
@@ -288,7 +302,9 @@ class OnPostgres(RelayCase):
         self.assertEqual((status, page["head_seq"], [e["id"] for e in page["entries"]]), (200, 1, [entry["id"]]))
         status, found = self.req("GET", "/v1/project/p/search", query="query=hello")
         self.assertEqual((status, found), (200, self.ops.search("hello")))
-        self.assertEqual(self.req("GET", "/v1/project"), (200, {"projects": ["p"]}))
+        status, listing = self.req("GET", "/v1/project")
+        self.assertEqual((status, listing["projects"], sorted(listing["heads"])), (200, ["p"], ["p"]))
+        self.assertEqual(listing["heads"]["p"]["head_seq"], 1)
         status, meta = self.req("GET", "/v1/project/p")
         self.assertEqual((status, meta["employee"], meta["grant_mode"], meta["head_seq"]), (200, A1, "write", 1))
 
@@ -314,13 +330,14 @@ class OnPostgres(RelayCase):
         self.project(self.ta["tenant"], "only-a").grant(A1, "write", by="op")
         status, out = self.req("GET", "/v1/project/only-a/state", toks=self.tb)
         self.assertEqual((status, out["error"]), (404, "unknown_project"))
-        self.assertEqual(self.req("GET", "/v1/project", toks=self.tb), (200, {"projects": ["p"]}))
+        status, listing = self.req("GET", "/v1/project", toks=self.tb)
+        self.assertEqual((status, listing["projects"], listing["heads"]["p"]["head_seq"]), (200, ["p"], 1))
 
     def test_no_grant_is_403_and_read_grant_cannot_write(self):
         for path in ("/v1/project/p/state", "/v1/project/p/entries", "/v1/project/p/search"):
             status, out = self.req("GET", path, who=A2)
             self.assertEqual((status, out["error"]), (403, "no_grant"), path)
-        self.assertEqual(self.req("GET", "/v1/project", who=A2), (200, {"projects": []}))
+        self.assertEqual(self.req("GET", "/v1/project", who=A2), (200, {"projects": [], "heads": {}}))
         status, out = self.req("POST", "/v1/project/p/append", who=A3, body={"batch": [post()]})
         self.assertEqual(status, 403, out)
         self.assertEqual(self.ops.head_seq(), 0)
@@ -437,6 +454,49 @@ class OnPostgres(RelayCase):
             remote.RemoteProject(cfg, "nope", me=A1).state()
         self.assertEqual(self.ops.head_seq(), 2)
 
+    # ---- storage P4a (engine eb5ab794): heads on the list route, capture over a token (k3) ----------------------
+    def test_p4a_heads_ride_the_list_route_for_readable_projects_only(self):
+        self.assertEqual(self.req("POST", "/v1/project/p/append", body={"batch": [post()]})[0], 200)
+        self.cli("project", "add", self.ta["tenant"], "hidden")  # closed until a grant (ruling D3)
+        for who in (A1, A3):
+            status, listing = self.req("GET", "/v1/project", who=who)
+            self.assertEqual((status, listing["projects"], sorted(listing["heads"])), (200, ["p"], ["p"]), who)
+            head = listing["heads"]["p"]
+            self.assertEqual(sorted(head), ["head_seq", "last_at", "redact_gen"])
+            self.assertEqual((head["head_seq"], head["last_at"]), (1, self.ops.last_at()))
+
+    def test_p4a_ingest_through_the_relay_is_authored_by_the_channel_and_stamped_with_the_token(self):
+        key = "capture:%s:e1" % A1
+        body = {"batch": [capture(A1, src="telegram", via="david")], "ingest": True, "key": key}
+        status, out = self.req("POST", "/v1/project/p/append", body=body)
+        self.assertEqual(status, 200, out)
+        e = self.ops.entries()[-1]
+        self.assertEqual((e["author"], e["body"]["capture"]["via"]), ("ingest:telegram", A1))
+        status, again = self.req("POST", "/v1/project/p/append", body=body)
+        self.assertEqual((status, again.get("replayed"), self.ops.head_seq()), (200, True, 1), again)
+        # judged on the token's employee, never on the human role the source claims (k3(b))
+        status, out = self.req("POST", "/v1/project/p/append", body={"batch": [claim(e["id"])]})
+        self.assertEqual((status, out.get("error")), (400, "not_human_source"), out)
+        src = self.req("GET", "/v1/project/p/state")[1]["sources"][e["id"]]
+        self.assertEqual((src["role"], src["via"], src["claimed_role"], src["ceiling"]), ("other", A1, "human",
+                                                                                          "observed"))
+
+    def test_p4a_a_plain_source_gets_the_tokens_via_over_the_clients(self):
+        status, out = self.req("POST", "/v1/project/p/append", body={"batch": [capture(A1, via="david")]})
+        self.assertEqual(status, 200, out)
+        self.assertEqual(self.ops.entries()[-1]["body"]["capture"]["via"], A1)
+
+    def test_p4a_ingest_refusals_through_the_relay(self):
+        cases = ((A1, {"batch": [capture(A2)], "ingest": True}, 403, "ingest_home_mismatch"),
+                 (A1, {"batch": [post()], "ingest": True}, 400, "bad_ingest"),
+                 (A1, {"batch": [capture(A1)], "ingest": True, "key": "capture:%s:e1" % A2}, 400, "bad_ingest"),
+                 (A3, {"batch": [capture(A3)], "ingest": True}, 403, "no_grant"),
+                 (A2, {"batch": [capture(A2)], "ingest": True}, 403, "no_grant"))
+        for who, body, code, error in cases:
+            status, out = self.req("POST", "/v1/project/p/append", who=who, body=body)
+            self.assertEqual((status, out.get("error")), (code, error), (who, body))
+        self.assertEqual(self.ops.head_seq(), 0)
+
     # ---- the owner's CLI (ruling D3) ----------------------------------------------------------------------------
     def cli(self, *argv, login="owner"):
         from relay import cli as relay_cli
@@ -455,7 +515,7 @@ class OnPostgres(RelayCase):
         self.assertRegex(self.cli("project", "migrate"), r"^project schema version \d+\n$")
         self.assertEqual(self.cli("project", "add", t, "q"), "%s\tq\tclosed until project grant\n" % t)
         self.assertEqual(self.cli("project", "add", t, "q"), "%s\tq\tclosed until project grant\n" % t)
-        self.assertEqual(self.req("GET", "/v1/project", who=A2), (200, {"projects": []}))
+        self.assertEqual(self.req("GET", "/v1/project", who=A2), (200, {"projects": [], "heads": {}}))
         status, out = self.req("POST", "/v1/project/q/append", who=A2, body={"batch": [post()]})
         self.assertEqual((status, out["error"]), (403, "no_grant"))
         self.assertEqual(self.cli("project", "grant", t, "q", A2, "write"), "q\t%s\twrite\n" % A2)
