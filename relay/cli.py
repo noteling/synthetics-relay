@@ -210,8 +210,14 @@ def cmd_migrate_legacy(args, out, stdin):
     already here is refused unless --resume. The legacy files are only read."""
     from . import legacy
     source = os.path.realpath(args.source)
-    if args.data and os.path.realpath(args.data) == source:
-        raise SystemExit("%s: --data must be a new directory, not the legacy one (it is only read)" % args.cmd_name)
+    if args.data:
+        target = os.path.realpath(args.data)
+        if target == source:
+            raise SystemExit("%s: --data must be a new directory, not the legacy one (it is only read)"
+                             % args.cmd_name)
+        if os.path.commonpath([source, target]) == source:
+            raise SystemExit("%s: --data must be a new directory, not inside the legacy one (it is only read)"
+                             % args.cmd_name)
     try:
         bundles = legacy.read(source, only=args.tenant)
     except (legacy.LegacyError, OSError) as exc:
