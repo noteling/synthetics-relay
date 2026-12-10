@@ -23,6 +23,11 @@ pickup answer died with copy 2 reached its home before that lease ran out (a liv
 
 A2: a recipient that never polls. Its message expires once (a sweep 8 days on expires 1, the next expires 0), the
 sender's status says `expired`, the recipient's inbox no longer hands it out, and a late ack is `unknown`.
+A2 sender side (S5, issue #12; needs SYNTHETIC_SRC, a noteling/synthetic checkout with `reconcile.final`): a real
+scratch Synthetics home sends to that recipient through relay-client over HTTP. The client's clock moves 541 s on
+(the row turns `uncertain`), a sweep 9 days on expires it, and the next pass ends the outbox row final `failed`
+with exactly one `delivery_failed` notice in the sender's home; two more passes send nothing and add no notice.
+Without SYNTHETIC_SRC the report says the sender side was skipped (the command line refuses to run without it).
 
 Prints one JSON report and `ACCEPTANCE PASS` or `ACCEPTANCE FAIL`; the exit code is 0 only on pass.
 """
@@ -37,6 +42,7 @@ import signal
 import socket
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 import urllib.error
@@ -48,6 +54,7 @@ if ROOT not in sys.path:
     sys.path.insert(0, ROOT)
 
 from relay.app import FAULT_ENV  # noqa: E402
+from relay.client import Channel, Home, HttpTransport, RelayClient, State  # noqa: E402
 from relay.storage import postgres as pg  # noqa: E402
 
 FAULT_VARS = dict(FAULT_ENV)
@@ -144,8 +151,9 @@ def http(copy, method, path, token, body=None, query=""):
 
 
 class Harness(object):
-    def __init__(self, cluster, pairs, messages, copies, lease_s, logdir, seed):
+    def __init__(self, cluster, pairs, messages, copies, lease_s, logdir, seed, synthetic_src=None):
         self.cluster, self.pairs, self.messages, self.lease_s = cluster, pairs, messages, lease_s
+        self.synthetic_src = synthetic_src
         self.logdir = logdir
         self.rand = random.Random(seed)
         self.db = cluster.new_database()
@@ -418,6 +426,7 @@ class Harness(object):
         owner = pg.PostgresStorage(self.cluster.dsn(self.db, pg.OWNER_ROLE))
         try:
             later = datetime.now(timezone.utc) + timedelta(days=8)
+            self.a2_later = later
             first = owner.tenant(self.tenant).sweep(later)["expired"]
             second = owner.tenant(self.tenant).sweep(later + timedelta(minutes=1))["expired"]
         finally:
@@ -433,16 +442,103 @@ class Harness(object):
         return all(checks.values()), {"first_sweep_expired": first, "second_sweep_expired": second,
                                       "status": status, "checks": checks}
 
+    SYN = (
+        "import json, sys\n"
+        "from synthetics.store import Store\n"
+        "op, home, arg = sys.argv[1], sys.argv[2], sys.argv[3]\n"
+        "with Store(home) as s:\n"
+        "    if op == 'init':\n"
+        "        s.initialize('A2 sender', 'tester'); out = s.identity()['id']\n"
+        "    elif op == 'send':\n"
+        "        out = s.message_send(arg, 'a2 sender side', key='a2-sender')\n"
+        "    elif op == 'message':\n"
+        "        out = s._get('messages', arg)\n"
+        "    elif op == 'notices':\n"
+        "        out = [e for e in (json.loads(r[0]) for r in s.db.execute('SELECT data FROM events ORDER BY seq'))\n"
+        "               if e.get('kind') == 'delivery_failed']\n"
+        "print(json.dumps(out, default=str))\n")
+
+    def run_a2_sender(self, base):
+        """S5: the sender's side of A2 with a real home and relay-client; base is the sweep time A2 already used."""
+        src = self.synthetic_src
+        if not src:
+            return True, {"skipped": "no SYNTHETIC_SRC"}
+        folder = tempfile.mkdtemp(prefix="a2-sender-", dir=self.cluster.root)
+        home, key = os.path.join(folder, "home"), os.path.join(folder, "relay.key")
+        env = {k: v for k, v in os.environ.items() if k not in ("SYNTHETICS_SESSION_RUN", "SYNTHETICS_HOME")}
+        env["PYTHONPATH"] = src
+
+        def syn(op, arg=""):
+            out = subprocess.run([sys.executable, "-c", self.SYN, op, home, arg], capture_output=True, text=True,
+                                 env=env, timeout=120, stdin=subprocess.DEVNULL)
+            if out.returncode != 0:
+                raise RuntimeError("synthetics %s: %s" % (op, out.stderr[-500:]))
+            return json.loads(out.stdout)
+
+        emp = syn("init")
+        recipient = self.receivers[-1]
+        fd = os.open(key, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        with os.fdopen(fd, "w") as fh:
+            fh.write(secrets.token_hex(24) + "\n")
+        owner = pg.PostgresStorage(self.cluster.dsn(self.db, pg.OWNER_ROLE))
+        try:
+            token = owner.issue_token(self.tenant, "relay", emp, host="a2-sender")
+            owner.add_route(self.tenant, emp, recipient)
+        finally:
+            owner.close()
+        reg = subprocess.run([sys.executable, "-m", "synthetics", "--home", home, "channel", "register", "relay",
+                              "--source-prefix", "relay:", "--key-file", key, "--route", recipient],
+                             capture_output=True, text=True, env=env, timeout=120, stdin=subprocess.DEVNULL)
+        if reg.returncode != 0:
+            raise RuntimeError("channel register: " + reg.stderr[-500:])
+        mid = syn("send", recipient)["id"]
+        channel = Channel(home, key, pythonpath=src)
+        channel.env = dict(env)
+        clock = [datetime.now(timezone.utc)]
+        client = RelayClient(self.tenant, [Home(emp, channel, token)], HttpTransport(self.copies[0].url),
+                             State(os.path.join(folder, "state.json")))
+        client.clock = lambda: clock[0]
+        pinned = len(client.pin()) == 1
+        passes = [client.run_once()]                            # sent
+        clock[0] += timedelta(seconds=541)
+        passes.append(client.run_once())                        # the claim turns uncertain (relay_stored)
+        owner = pg.PostgresStorage(self.cluster.dsn(self.db, pg.OWNER_ROLE))
+        try:
+            later = base + timedelta(days=9)
+            first = owner.tenant(self.tenant).sweep(later)["expired"]
+            second = owner.tenant(self.tenant).sweep(later + timedelta(minutes=1))["expired"]
+        finally:
+            owner.close()
+        clock[0] += timedelta(days=9)
+        passes.append(client.run_once())                        # reconcile: expired -> failed --final
+        settled_notices = syn("notices")
+        passes.append(client.run_once())
+        passes.append(client.run_once())
+        whats = [[r["what"] for r in p] for p in passes]
+        state = syn("message", mid)["channel_states"]["relay"]
+        notices = syn("notices")
+        final = [r for r in passes[2] if r["what"] == "reconciled_failed" and r.get("message_id") == mid]
+        checks = {"pinned": pinned, "sent": "sent" in whats[0], "uncertain": "uncertain_stored" in whats[1],
+                  "expired_once": (first, second) == (1, 0),
+                  "reconciled_final": [(r.get("relay_state"), r.get("final")) for r in final] == [("expired", True)],
+                  "outbox_failed_final": (state.get("state"), (state.get("reconciled") or {}).get("final"))
+                  == ("failed", True),
+                  "one_notice": [n.get("message_id") for n in notices] == [mid] and len(settled_notices) == 1,
+                  "never_resent": all("sent" not in w for w in whats[2:])}
+        return all(checks.values()), {"message_id": mid, "passes": whats, "sweeps": [first, second],
+                                      "outbox_state": state.get("state"), "notices": len(notices), "checks": checks}
+
     def stop(self):
         for c in self.copies:
             c.stop()
 
 
-def run(cluster, pairs=20, messages=2000, copies=3, lease_s=10, timeout=600, logdir=None, seed=1209):
+def run(cluster, pairs=20, messages=2000, copies=3, lease_s=10, timeout=600, logdir=None, seed=1209,
+        synthetic_src=None):
     if copies < 2:
         raise ValueError("A1 needs at least 2 copies")
     logdir = logdir or cluster.root
-    h = Harness(cluster, pairs, messages, copies, lease_s, logdir, seed)
+    h = Harness(cluster, pairs, messages, copies, lease_s, logdir, seed, synthetic_src)
     try:
         seconds = h.run_a1(timeout)
         ok1, a1 = h.check_a1(seconds)
@@ -450,6 +546,11 @@ def run(cluster, pairs=20, messages=2000, copies=3, lease_s=10, timeout=600, log
             ok2, a2 = h.run_a2()
         except Exception as exc:  # noqa: BLE001 - reported
             ok2, a2 = False, {"error": "%s: %s" % (type(exc).__name__, exc)}
+        try:
+            ok3, a2["sender"] = h.run_a2_sender(getattr(h, "a2_later", datetime.now(timezone.utc) + timedelta(days=8)))
+        except Exception as exc:  # noqa: BLE001 - reported
+            ok3, a2["sender"] = False, {"error": "%s: %s" % (type(exc).__name__, exc)}
+        ok2 = ok2 and ok3
     finally:
         h.stop()
         cluster.drop_database(h.db)
@@ -473,13 +574,18 @@ def main(argv=None):
     p.add_argument("--timeout", type=int, default=600)
     p.add_argument("--seed", type=int, default=1209)
     p.add_argument("--report", help="also write the JSON report here")
+    p.add_argument("--synthetic-src", default=os.environ.get("SYNTHETIC_SRC"),
+                   help="noteling/synthetic checkout with reconcile.final, for A2's sender side (default $SYNTHETIC_SRC)")
     args = p.parse_args(argv)
+    if not args.synthetic_src:
+        raise SystemExit("acceptance: A2's sender side needs --synthetic-src or SYNTHETIC_SRC (S5)")
     from tests import pgcluster
     reason = pgcluster.skip_reason()
     if reason:
         raise SystemExit("acceptance: " + reason)
     cluster = pgcluster.cluster()
-    ok, report = run(cluster, args.pairs, args.messages, args.copies, args.lease_s, args.timeout, seed=args.seed)
+    ok, report = run(cluster, args.pairs, args.messages, args.copies, args.lease_s, args.timeout, seed=args.seed,
+                     synthetic_src=os.path.abspath(args.synthetic_src))
     text = json.dumps(report, indent=2, sort_keys=True)
     print(text)
     if args.report:

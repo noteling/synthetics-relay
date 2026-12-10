@@ -1,7 +1,8 @@
 """R4a: relay-client end to end against the in-process relay and two (or three) scratch Synthetics homes, each a
 separate "host" with its own token, channel key and client state. The homes are driven only through the channel
 contract by the client; the test itself reads them through a subprocess (SYNTHETIC_SRC, a noteling/synthetic
-checkout with relay R3, main b8258dd5 or later; the #188 reconcile test needs e0a16ada or later)."""
+checkout with relay R3, main b8258dd5 or later; the #188 reconcile test needs e0a16ada or later, the S5 test a
+synthetic with feature reconcile.final)."""
 import json
 import os
 import subprocess
@@ -432,6 +433,34 @@ class ClientEndToEnd(RelayCase):
         self.assertEqual(got[0]["source"], "relay:" + self.tenant_id)
         state = self.relay_state("a", sent["id"])
         self.assertEqual((state["state"], state["receipt"]), ("delivered", "relay:%s:%s" % (self.tenant_id, got[0]["id"])))
+
+    # -- S5 (issue #12): an expired message ends final failed on the sender, with one notice, and no resend ------
+
+    def test_S5_expired_message_is_final_with_one_notice_and_never_resent(self):
+        sent = self.syn("send", self.home("a"), to=self.emp("b"), body="while B is gone", key="x1")
+        self.run_hosts("a")
+        self.advance(seconds=541)                        # the engine claim turns uncertain: B never fetched it
+        self.run_hosts("a")
+        self.assertEqual(self.relay_state("a", sent["id"])["state"], "uncertain")
+        self.advance(days=8)                             # past the relay's 7-day expiry
+        report = self.run_hosts("a")["a"]
+        done = [r for r in report if r["what"] == "reconciled_failed"]
+        self.assertEqual([(r["message_id"], r["relay_state"], r["final"]) for r in done],
+                         [(sent["id"], "expired", True)], report)
+        state = self.relay_state("a", sent["id"])
+        self.assertEqual(state["state"], "failed")
+        self.assertIs(state["reconciled"]["final"], True)
+        self.assertEqual(state["reconciled"]["note"], "relay expired")
+        sends = len([c for c in self.transport.calls if c == ("POST", "/v1/send")])
+        for _ in range(2):                               # later passes: nothing resent, still one notice
+            self.run_hosts("a")
+        self.assertEqual(len([c for c in self.transport.calls if c == ("POST", "/v1/send")]), sends)
+        notices = [e for e in self.syn("events", self.home("a")) if e.get("kind") == "delivery_failed"]
+        self.assertEqual([(n["message_id"], n["sender"], n["channel"]) for n in notices],
+                         [(sent["id"], "runtime", "relay")])
+        self.assertIn("relay expired", notices[0]["body"])
+        self.run_hosts("b")                              # B comes back: the expired message is never delivered
+        self.assertEqual(self.received("b", sent["id"]), [])
 
 
 if __name__ == "__main__":
