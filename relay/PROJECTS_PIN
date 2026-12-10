@@ -2,7 +2,10 @@
 # The engine package (noteling/synthetic) is installed beside the relay at this commit; relay/projects.py refuses to
 # serve /v1/project and /v1/runs (404 projects_disabled) unless every file below hashes as listed here.
 # tests/test_p3b_projects.py checks this file against SYNTHETIC_SRC (a checkout or archive of the commit).
-commit a878797b72163ce17822142deece832df177f43c
-file synthetics/projects.py e39baa267472a34913ad13ae626b60bcca03948f831d20e44f66c4155bf24f96
-file synthetics/projectservice.py 503d08fba042d93204a54ba8476edd179cdcf922f44a0313015ad082373fd07d
+# P4a (engine PR #247, eb5ab794): projectlog.py joins the list; its fold judges a token-captured source (capture.via)
+# by that employee, never as a human-role source (P4 k3(b)), which the server's intent checks rely on.
+commit eb5ab794e00a3b93ddc755bd7da8c3857e07b3f6
+file synthetics/projectlog.py 4e1b17b6fd4a4089eb107120d145be3a8bdba831d34c02bd481e74e717cf1a86
+file synthetics/projects.py 203b89c76f07a5a662207fc917dc25cd9cd2acd0eef607329f55777750eaa7ff
+file synthetics/projectservice.py 4095de12d6bc57a6637b7426be32185d102ecaaa0723fba30901333475846dc6
 file synthetics/projectstore/postgres.py 3c7929c4317566a807adfbc91d2fc2695404b165b66776e2ed5a35e51026c7ac
