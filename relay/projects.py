@@ -1,4 +1,5 @@
-"""Project memory routes (storage P3b; P0 r0 3.3, ruling D1): /v1/project... and /v1/runs/... on the relay.
+"""Project memory routes (storage P3b; P0 r0 3.3, ruling D1): /v1/project... and /v1/runs/... on the relay, and the
+company log's /v1/company... (storage P4b1).
 
 The relay does not know project memory. It mounts the engine's ``synthetics.projectservice.dispatch`` (the engine's
 RemoteProject is the client of exactly that contract) and adds only what every relay route has: the relay token
@@ -32,7 +33,8 @@ JSON_TYPES = ("application/json",)
 
 
 def is_project_path(path):
-    return path == "/v1/project" or path.startswith("/v1/project/") or path.startswith("/v1/runs/")
+    return (path == "/v1/project" or path.startswith("/v1/project/") or path.startswith("/v1/runs/")
+            or path == "/v1/company" or path.startswith("/v1/company/"))
 
 
 def read_pin(path=PIN):
