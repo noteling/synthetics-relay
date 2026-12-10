@@ -19,6 +19,10 @@ Config (JSON): {"server": URL, "tenant": TENANT_ID, "state": PATH,
                 "aliases": {NAME: EMPLOYEE_ID} (optional),
                 "remote_members": [EMPLOYEE_ID, ...] (optional; team ask T2: the members this client routes to other
                                   hosts, and the only ones it sends a home's team ask to),
+                "claims_via": EMPLOYEE_ID (optional; claim C2: the company's claims coordinator. Unset: no claim
+                              hop, each host's own gate only),
+                "claim_wait_seconds": N (optional, 60-86400, default 600: a held follow-up is released
+                                      claim_unconfirmed when the coordinator has not answered by then),
                 "homes": [{"home": PATH, "employee_id": ID, "key_file": PATH, "token_file": PATH}]}
 Token and key files are read at start and never put in argv or logs.
 """
@@ -36,7 +40,8 @@ from urllib import error as urlerror
 from urllib import parse as urlparse
 from urllib import request as urlrequest
 
-EMPLOYEE_RE = re.compile(r"employee-[0-9a-f]{32}")   # always fullmatch: re.match with $ accepts a trailing "\n"
+EMPLOYEE_RE = re.compile(r"employee-[0-9a-f]{32}")
+CLAIM_WAIT = 600   # claim C2 (c5): seconds a held follow-up waits for the coordinator before it is released   # always fullmatch: re.match with $ accepts a trailing "\n"
 ERROR_RE = re.compile(r"^[a-z][a-z0-9_]{0,63}$")
 LOCAL_HOSTS = ("127.0.0.1", "localhost", "::1")
 BATCH = 50
@@ -194,6 +199,27 @@ class Channel(object):
     def ask_in(self, items):
         return self.call("ask-in", lines=items)[1]
 
+    # Claim C2 (synthetic feature request_claim, docs/request-claims.md).
+
+    def claims_via(self, employee):
+        args = ("--employee", employee) if employee else ("--none",)
+        code, rows = self.call("claims-via", *args)
+        if code != 0 or len(rows) != 1 or rows[0].get("result") == "rejected":
+            raise ConfigError("channel claims-via failed (exit %s): %s" % (code, rows[:1]))
+        return rows[0]
+
+    def claims_out(self):
+        code, rows = self.call("claims-out")
+        if code != 0:
+            raise ConfigError("channel claims-out failed (exit %s): %s" % (code, rows[:1]))
+        return rows
+
+    def claim_in(self, items):
+        return self.call("claim-in", lines=items)[1]
+
+    def claim_result(self, items):
+        return self.call("claim-result", lines=items)[1]
+
     def leg_handled(self, source, external_id):
         code, rows = self.call("leg-handled", "--source", source, "--external-id", external_id)
         return rows[0] if rows else {"result": "rejected", "error": {"code": "exit_%s" % code}}
@@ -236,6 +262,11 @@ class State(object):
         self.inflight = data.get("inflight") or {}
         self.legs = data.get("legs") or {}
         self.legs_in = data.get("legs_in") or {}
+        # Claim C2: claims[message id] = {home, at, env}, a held row's claim sent to the coordinator (member side).
+        self.claims = data.get("claims") or {}
+        # claims_silent[coordinator] = since: a claim to it timed out unanswered and nothing has come back since.
+        # While it is known silent, new held rows are released at once (claim_unconfirmed), still claimed.
+        self.claims_silent = data.get("claims_silent") or {}
 
     def leg_in(self, employee_id, event_id):
         return (self.legs_in.get(employee_id) or {}).get(event_id or "")
@@ -269,7 +300,8 @@ class State(object):
         try:
             with os.fdopen(fd, "w", encoding="utf-8") as handle:
                 json.dump({"questions": self.questions, "inflight": self.inflight, "legs": self.legs,
-                           "legs_in": self.legs_in}, handle, sort_keys=True)
+                           "legs_in": self.legs_in, "claims": self.claims,
+                           "claims_silent": self.claims_silent}, handle, sort_keys=True)
             os.chmod(tmp, 0o600)
             os.replace(tmp, self.path)
         except BaseException:
@@ -336,10 +368,12 @@ class Home(object):
 
 
 class RelayClient(object):
-    def __init__(self, tenant, homes, transport, state, aliases=None, clock=None, remote_members=None):
+    def __init__(self, tenant, homes, transport, state, aliases=None, clock=None, remote_members=None,
+                 claims_via=None, claim_wait=CLAIM_WAIT):
         self.tenant, self.homes, self.transport, self.state = tenant, homes, transport, state
         self.aliases = dict(aliases or {})
         self.remote_members = list(remote_members or [])
+        self.claims_via, self.claim_wait = claims_via, claim_wait
         self.clock = clock or utcnow
         self.report = []
         self.unsettled = {}
@@ -361,8 +395,14 @@ class RelayClient(object):
         remote = cfg.get("remote_members") or []
         if not isinstance(remote, list) or not all(isinstance(m, str) and EMPLOYEE_RE.fullmatch(m) for m in remote):
             raise ConfigError("remote_members must list employee IDs")
+        via = cfg.get("claims_via")
+        if via is not None and not (isinstance(via, str) and EMPLOYEE_RE.fullmatch(via)):
+            raise ConfigError("claims_via must be an employee ID")
+        wait = cfg.get("claim_wait_seconds", CLAIM_WAIT)
+        if isinstance(wait, bool) or not isinstance(wait, int) or not 60 <= wait <= 86400:
+            raise ConfigError("claim_wait_seconds must be 60-86400")
         return cls(cfg["tenant"], homes, transport or HttpTransport(cfg["server"]), State(cfg["state"]),
-                   aliases=aliases, remote_members=remote)
+                   aliases=aliases, remote_members=remote, claims_via=via, claim_wait=wait)
 
     def note(self, home, what, **fields):
         self.report.append(dict(fields, home=home.employee_id, what=what))
@@ -392,9 +432,11 @@ class RelayClient(object):
             features = home.channel.features()
             self.reconcile(home, features)
             self.poll(home, features)
+            self.claims_sync(home, features)
             self.inbound(home, features)
             self.outbound(home, features)
             self.team_out(home, features)
+            self.claims_out(home, features)
         self.state.prune(self.clock())
         self.state.save()
         return self.report
@@ -650,6 +692,11 @@ class RelayClient(object):
                 # (c): mail for anyone but the pinned employee is never fed.
                 acks.append({"id": env.get("id"), "result": "rejected", "error": "wrong_recipient"})
                 self.note(home, "wrong_recipient", envelope=env.get("id"))
+                continue
+            if env.get("kind") == "claim":
+                ack = self.inbound_claim(home, env, features)
+                if ack:
+                    acks.append(ack)
                 continue
             if env.get("kind") == "hop":
                 ack = self.inbound_hop(home, env, features)
@@ -916,6 +963,143 @@ class RelayClient(object):
             elif state == "unknown":
                 self.note(home, "leg_status_unknown", envelope=env_id)
                 self.state.legs.pop(env_id)
+
+    # -- who's on it across hosts (claim C2; synthetic feature request_claim) ------------------------------------
+
+    def claims_sync(self, home, features):
+        """Tell the home who coordinates (it keeps the latest value; unset -> no hop)."""
+        if "request_claim" not in features:
+            return
+        try:
+            home.channel.claims_via(self.claims_via)
+        except ConfigError as exc:
+            self.note(home, "claims_via_failed", error=str(exc))
+
+    def claim_env_id(self, home, ref, what):
+        key = "\x1f".join((self.tenant, home.employee_id, ref, what)).encode("utf-8")
+        return "message-" + hashlib.sha256(key).hexdigest()[:32]
+
+    def claim_env(self, home, to, what, claim):
+        return {"v": 1, "id": self.claim_env_id(home, claim["ref"], what), "from": home.employee_id, "to": to,
+                "kind": "claim", "sent_at": iso(self.clock()), "body": "", "claim": claim}
+
+    def release(self, home, mid, why):
+        rows = home.channel.claim_result([{"v": 1, "message_id": mid, "result": "unconfirmed"}])
+        self.state.claims.pop(mid, None)
+        self.note(home, why, message_id=mid, result=(rows[0] if rows else {}).get("result"))
+
+    def claims_out(self, home, features):
+        """Member side: each held row sends one claim to the coordinator; no answer within the wait -> released
+        claim_unconfirmed (c5). With no coordinator configured, held rows are released at once; while the
+        coordinator is known silent (a claim timed out, no answer since), new rows are claimed and released at once."""
+        if "request_claim" not in features:
+            return
+        try:
+            lines = home.channel.claims_out()
+        except ConfigError as exc:
+            self.note(home, "claims_out_failed", error=str(exc))
+            return
+        now = self.clock()
+        for line in lines:
+            mid = line.get("message_id")
+            if not isinstance(mid, str):
+                continue
+            if not self.claims_via:
+                self.release(home, mid, "claim_unconfirmed")
+                continue
+            entry = self.state.claims.get(mid)
+            if entry is not None:
+                if now - parse_ts(entry["at"]) >= timedelta(seconds=self.claim_wait):
+                    self.state.claims_silent.setdefault(self.claims_via, iso(now))
+                    self.release(home, mid, "claim_unconfirmed")
+                elif not entry.get("sent"):
+                    self.send_claim(home, mid, entry)
+                continue
+            claim = {"scope": "request", "step": "claim", "ref": mid, "at": line.get("at")}
+            for k in ("k1", "k2"):
+                if line.get(k):
+                    claim[k] = line[k]
+            entry = {"home": home.employee_id, "at": iso(now), "env": self.claim_env(home, self.claims_via,
+                                                                                     "claim", claim)}
+            self.state.claims[mid] = entry
+            self.send_claim(home, mid, entry)
+            if mid in self.state.claims and self.claims_via in self.state.claims_silent:
+                # Known silent (asleep or down): don't make this reply wait claim_wait too. The claim still went,
+                # so the coordinator records it and its answer ends the silence.
+                self.release(home, mid, "claim_unconfirmed_silent")
+
+    def send_claim(self, home, mid, entry):
+        state, error = self.send_env(home, entry["env"])
+        if state == "sent":
+            entry["sent"] = True
+            self.note(home, "claim_sent", message_id=mid)
+        elif state == "refused":
+            self.note(home, "claim_refused", message_id=mid, error=error)
+            self.release(home, mid, "claim_unconfirmed")
+        else:
+            self.note(home, "claim_send_down", message_id=mid)   # retried next pass; the wait still runs
+
+    def inbound_claim(self, home, env, features):
+        """A claim to this home (it must be the coordinator), or the coordinator's answer to a claim this client
+        sent. Returns the relay ack, or None to leave it in the relay inbox for a later pass."""
+        reject = lambda code: {"id": env["id"], "result": "rejected",
+                               "error": code if isinstance(code, str) and ERROR_RE.fullmatch(code) else "rejected"}
+        if "request_claim" not in features:
+            self.note(home, "claim_unsupported", envelope=env["id"])
+            return reject("claim_unsupported")
+        claim = env.get("claim") or {}
+        if claim.get("step") == "claim":
+            if self.claims_via != home.employee_id:
+                self.note(home, "claim_not_coordinator", envelope=env["id"])
+                return reject("not_coordinator")
+            line = {"v": 1, "claimant": env["from"], "ref": claim.get("ref"), "at": claim.get("at")}
+            for k in ("k1", "k2"):
+                if claim.get(k):
+                    line[k] = claim[k]
+            rows = home.channel.claim_in([line])
+            row = rows[0] if rows else {}
+            if row.get("result") == "granted":
+                answer = {"scope": "request", "step": "granted", "ref": claim["ref"]}
+            elif row.get("result") == "held_by" and isinstance(row.get("held_by"), dict):
+                held = row["held_by"]
+                answer = {"scope": "request", "step": "held_by", "ref": claim["ref"], "holder": held.get("employee"),
+                          "until": held.get("until"), "state": held.get("state")}
+            else:
+                code = (row.get("error") or {}).get("code")
+                self.note(home, "claim_in_rejected", envelope=env["id"], error=code)
+                return reject(code)
+            state, error = self.send_env(home, self.claim_env(home, env["from"], "answer:" + env["id"], answer))
+            if state == "down":
+                self.note(home, "claim_answer_down", envelope=env["id"])
+                return None     # unacked: listed again after its lease; claim-in answers the same claimant the same
+            if state == "refused":
+                self.note(home, "claim_answer_refused", envelope=env["id"], error=error)
+            else:
+                self.note(home, "claim_" + answer["step"], envelope=env["id"], claimant=env["from"])
+            return {"id": env["id"], "result": "accepted"}
+        ref = claim.get("ref")
+        if env["from"] == self.claims_via and self.state.claims_silent.pop(env["from"], None) is not None:
+            self.note(home, "claim_coordinator_back", envelope=env["id"])   # hops wait for answers again
+        entry = self.state.claims.get(ref or "")
+        if entry is None or entry.get("home") != home.employee_id:
+            self.note(home, "claim_answer_unknown", envelope=env["id"])
+            return reject("unknown_claim")
+        if env["from"] != entry["env"]["to"]:
+            self.note(home, "claim_answer_not_coordinator", envelope=env["id"])
+            return reject("not_coordinator")
+        item = {"v": 1, "message_id": ref, "result": claim.get("step")}
+        if claim.get("step") == "held_by":
+            item["held_by"] = {"employee": claim.get("holder"), "until": claim.get("until"),
+                               "state": claim.get("state")}
+        rows = home.channel.claim_result([item])
+        row = rows[0] if rows else {}
+        if row.get("result") in ("granted", "cancelled", "released", "duplicate"):
+            self.state.claims.pop(ref, None)
+            self.note(home, "claim_result_" + row["result"], message_id=ref)
+            return {"id": env["id"], "result": "accepted"}
+        code = (row.get("error") or {}).get("code")
+        self.note(home, "claim_result_rejected", message_id=ref, error=code)
+        return reject(code)
 
     def feed_line(self, env):
         line = {"v": 1, "kind": "message", "external_id": env["id"], "occurred_at": env["sent_at"],

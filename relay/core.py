@@ -14,12 +14,20 @@ QUESTION_RE = re.compile(r"^question-[0-9a-f]{32}$")
 EVENT_RE = re.compile(r"^event-[A-Za-z0-9_-]{1,64}$")
 ERROR_RE = re.compile(r"^[a-z][a-z0-9_]{0,63}$")
 TS_RE = re.compile(r"^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(\.\d{1,6})?Z$")
-KINDS = ("message", "question", "hop", "team")
+KINDS = ("message", "question", "hop", "team", "claim")
 # Team ask T2 (Codex R-a, 12-10): a leg is a `message` with `team_ask` {project, ask}; kind `team` carries a step on a
 # leg (answer/pass member -> asker, handled asker -> member). The asker's project log is the only truth; the relay
 # checks shape only. Kinds acked without an inbox event: hop always, team unless a late answer was fed plain.
 TEAM_STEPS = ("answer", "pass", "handled")
-NO_EVENT_KINDS = ("hop",)
+# Claim C2 (synthetic docs/request-claims.md): kind `claim` carries a "who's on it" claim to the coordinator home
+# (step claim) and its answer back (granted, held_by). Keys and IDs only: the body is always empty. Acked without an
+# inbox event, like a hop.
+CLAIM_SCOPES = ("request",)
+CLAIM_STEPS = ("claim", "granted", "held_by")
+CLAIM_STATES = ("claimed", "followed_up")
+KEY_RE = re.compile(r"^[0-9a-f]{64}$")
+EMPLOYEE_RE = re.compile(r"^employee-[0-9a-f]{32}$")
+NO_EVENT_KINDS = ("hop", "claim")
 OPTIONAL_EVENT_KINDS = ("team",)
 LEVELS = ("background", "normal", "urgent")
 # N2: the one hop notice Synthetics' Store._queue_hop builds (question_id, hop, person, since, via).
@@ -75,7 +83,7 @@ EXPORT_QUESTION_COLUMNS = ("envelope_id", "asker", "recipient", "question_id", "
 
 REQUIRED = ("v", "id", "from", "to", "kind", "sent_at", "body")
 OPTIONAL = ("thread", "in_reply_to", "question_id", "answers", "recipient_work_id", "project", "level", "hop",
-            "team_ask")
+            "team_ask", "claim")
 ACK_FIELDS = ("id", "result", "event_id", "error", "late_reply", "plain")
 
 
@@ -125,6 +133,11 @@ def validate_envelope(env):
             raise Reject("bad_team_ask")
         if env["kind"] == "team" and any(k in env for k in ("in_reply_to", "answers")):
             raise Reject("bad_field")
+    if "claim" in env or env["kind"] == "claim":
+        if env["kind"] != "claim" or env["body"] != "" or not valid_claim(env.get("claim")):
+            raise Reject("bad_claim")
+        if any(k in env for k in ("in_reply_to", "answers", "thread", "project")):
+            raise Reject("bad_field")
     if env["kind"] == "question":
         if not isinstance(env.get("question_id"), str) or not QUESTION_RE.fullmatch(env["question_id"]):
             raise Reject("bad_question_id")
@@ -167,6 +180,32 @@ def valid_team_ask(value, kind):
         if not isinstance(value["leg"], str) or not MESSAGE_RE.fullmatch(value["leg"]):
             return False
     return True
+
+
+def valid_claim(value):
+    """Closed shapes, all with {scope, step, ref}; ref = the claimant's outbox message id, so the answer finds its row.
+    claim: k1 and/or k2 (sha256 hex) and at. granted: nothing more. held_by: holder, until, state."""
+    if not isinstance(value, dict):
+        return False
+    if value.get("scope") not in CLAIM_SCOPES or value.get("step") not in CLAIM_STEPS:
+        return False
+    if not isinstance(value.get("ref"), str) or not MESSAGE_RE.fullmatch(value["ref"]):
+        return False
+    step, rest = value["step"], set(value) - {"scope", "step", "ref"}
+    if step == "claim":
+        keys = rest & {"k1", "k2"}
+        if not keys or rest != keys | {"at"}:
+            return False
+        if any(not isinstance(value[k], str) or not KEY_RE.fullmatch(value[k]) for k in keys):
+            return False
+        return isinstance(value["at"], str) and bool(TS_RE.fullmatch(value["at"]))
+    if step == "granted":
+        return not rest
+    if rest != {"holder", "until", "state"}:
+        return False
+    return (isinstance(value["holder"], str) and bool(EMPLOYEE_RE.fullmatch(value["holder"]))
+            and isinstance(value["until"], str) and bool(TS_RE.fullmatch(value["until"]))
+            and value["state"] in CLAIM_STATES)
 
 
 def ack_event_ok(kind, item):

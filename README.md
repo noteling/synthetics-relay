@@ -41,12 +41,12 @@ to run the client end-to-end tests against scratch homes).
 |---|---|
 | `POST /v1/send` | NDJSON, at most 50 envelopes and 512 KiB. Per line `accepted`, `duplicate` or `rejected` with `error` and `retry` |
 | `GET /v1/inbox?limit=50[&page=<cursor>]` | unacked envelopes to the token's employee, oldest first, each leased to this relay copy for 60 s: a leased one is listed again only once its lease has run out. Fetching is never an ack; `page` only continues one listing |
-| `POST /v1/ack` | per line `{id, result: accepted\|duplicate\|rejected, event_id?, error?, late_reply?, plain?}`; only the recipient can ack. `event_id` is required on an accepted ack, except for a hop, which has none, and a `team` step, which has one only with `plain: true` (a late answer fed as a plain message). `plain: true` says the asker's home fed a reply as a plain message, so `status` reports it uncorrelated. The body is kept under the tenant's retention (operating.md) |
+| `POST /v1/ack` | per line `{id, result: accepted\|duplicate\|rejected, event_id?, error?, late_reply?, plain?}`; only the recipient can ack. `event_id` is required on an accepted ack, except for a hop or a claim, which have none, and a `team` step, which has one only with `plain: true` (a late answer fed as a plain message). `plain: true` says the asker's home fed a reply as a plain message, so `status` reports it uncorrelated. The body is kept under the tenant's retention (operating.md) |
 | `GET /v1/status?ids=a,b` | for ids the token's employee sent: `stored\|fetched\|acked\|rejected\|expired\|unknown`, the envelope's `recipient`, the recipient `event_id` once acked, `correlated` for answers |
 
-Envelope (closed schema): `{v: 1, id: message-<32hex>, from, to, kind: message|question|hop|team, sent_at, body,
-thread?, in_reply_to?, question_id? (questions only), answers?, recipient_work_id?, project?, level?, hop? (hop only),
-team_ask? (message or team only)}`.
+Envelope (closed schema): `{v: 1, id: message-<32hex>, from, to, kind: message|question|hop|team|claim, sent_at,
+body, thread?, in_reply_to?, question_id? (questions only), answers?, recipient_work_id?, project?, level?, hop? (hop
+only), team_ask? (message or team only), claim? (claim only)}`.
 Rejections: `from_mismatch` (from ≠ token's employee), `bad_address` (to is not an employee ID; humans are never
 relayed), `not_routed` (no route; routes fail closed), `id_conflict` (same id, other payload; counted),
 `body_too_large` (> 64 KiB), `mailbox_full` (retry), and schema errors.
@@ -66,6 +66,14 @@ ask table and checks shape only. A *leg* (the ask sent to one member on another 
 envelope id and `step` = `answer` or `pass` (member to asker; body = the answer or the pass reason) or `handled`
 (asker to member: the ask ended, stand the leg down; empty body). A `team` envelope has no `in_reply_to` or
 `answers`. Any other shape is rejected `bad_team_ask`. See docs/client.md.
+
+Who's on it across hosts (claim C2): a `claim` envelope carries one human request's claim between a member host and
+the company's claims coordinator (Synthetics docs/request-claims.md). The relay keeps no claim table and checks
+shape only. `claim: {scope: "request", step, ref}` with `ref` = the claimant's outbox message id, and per step:
+`claim` (member to coordinator) adds `k1` and/or `k2` (sha256 hex keys of the request) and `at`; `granted` adds
+nothing; `held_by` adds `holder` (employee ID), `until` and `state` (`claimed` or `followed_up`). The body is always
+empty, and a claim has no `in_reply_to`, `answers`, `thread` or `project` (`bad_field`). Any other shape is rejected
+`bad_claim`. It is acked without an event, like a hop, and needs a route like any envelope.
 
 Retention: unacked mail expires after 7 days (body deleted). Metadata and payload hash are kept 30 days after
 ack, reject or expiry, then purged. Bodies are deleted with `secure_delete` and a WAL checkpoint.
