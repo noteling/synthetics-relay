@@ -127,9 +127,20 @@ held follow-up waits for its answer. Each pass, for each home with the feature:
   `channel claim-result`; `granted` rows are sent by the next outbound, `held_by` rows are cancelled in the home.
 - A home without the feature rejects a `claim` envelope `claim_unsupported`.
 
+**Team-ask legs (claim C2b; synthetic feature `ask_leg_claim` on the asker's home).** Only with `claims_via` set,
+a member's client claims each leg from its asker before feeding it: a `claim` envelope, scope `ask` (`ref` = the
+leg's id, `project`, `ask`), kept in state `leg_claims`. The leg is left unacked, so the relay lists it again after
+its 60 s lease. On the next listing: `granted` → fed; `held_by` → still waiting, asked again at the holder's lease
+end or 2 minutes after the answer, whichever comes first; `final` → acked `rejected` `ask_ended` and never fed. No
+answer within `claim_wait_seconds` → fed and noted `leg_claim_unconfirmed`, and the asker is known silent. While it
+is, new legs are claimed but fed at once (`leg_claim_unconfirmed_silent`) until it answers again. On the asker's
+side, a scope `ask` claim goes to `channel ask-claim-in`, and the answer goes back as a `claim` envelope. A home
+without `ask_leg_claim` rejects it `claim_unsupported`. A refusal `no_leg` (the leg was sent but isn't recorded
+yet) leaves the claim unacked for the next listing.
+
 **State.** The client keeps `inflight` (sent rows within their lease) and a hint map of inbound question events
 used only to fill a reply's `answers` hint, the legs it sent and is still polling (`legs`) and the legs fed to each
-member here (`legs_in`), the claims it sent and is waiting on (`claims`), and a silent coordinator (`claims_silent`). Hints and `legs_in` entries older than 7 days (the relay's question expiry) are pruned on
+member here (`legs_in`), the claims it sent and is waiting on (`claims`), a silent coordinator or asker (`claims_silent`), and leg claims (`leg_claims`). Hints, `legs_in` and `leg_claims` entries older than 7 days (the relay's question expiry) are pruned on
 every pass.
 
 Known limits:
