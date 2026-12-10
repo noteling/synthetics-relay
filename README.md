@@ -72,7 +72,10 @@ the company's claims coordinator (Synthetics docs/request-claims.md). The relay 
 shape only. `claim: {scope: "request", step, ref}` with `ref` = the claimant's outbox message id, and per step:
 `claim` (member to coordinator) adds `k1` and/or `k2` (sha256 hex keys of the request) and `at`; `granted` adds
 nothing; `held_by` adds `holder` (employee ID), `until` and `state` (`claimed` or `followed_up`). The body is always
-empty, and a claim has no `in_reply_to`, `answers`, `thread` or `project` (`bad_field`). Any other shape is rejected
+empty, and a claim has no `in_reply_to`, `answers`, `thread` or `project` (`bad_field`). Scope `ask` (C2b) carries a
+remote member's claim on a team-ask leg to the asker: `ref` = the leg's envelope id; `claim` adds `project` and
+`ask`; `granted` adds nothing; `held_by` adds `holder`, `until` and `state` `claimed`; `final` adds `state`
+(`answered`, `closed` or `passed`). Step `final` exists only in scope `ask`. Any other shape is rejected
 `bad_claim`. It is acked without an event, like a hop, and needs a route like any envelope.
 
 Retention: unacked mail expires after 7 days (body deleted). Metadata and payload hash are kept 30 days after
