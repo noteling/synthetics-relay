@@ -185,6 +185,35 @@ Use encrypted storage for the data volume if that matters.
   cluster: initdb in a new 0700 directory under `/tmp`, a unix socket in that directory only, removed at exit. It
   never connects to another Postgres. Without the variable, or without psycopg, those tests skip and say so.
 
+## Project memory (storage P3b; Postgres only)
+A relay on Postgres can also hold the company's project memory (team knowledge), so employees on several computers
+share one log per project. A SQLite relay never does: its `/v1/project` and `/v1/runs` routes answer
+`404 projects_disabled`. The project rules (validation, the fold, grants, the author, the run fence) are the
+engine's: the relay mounts `synthetics.projectservice` from the engine package at the commit in
+`relay/PROJECTS_PIN` and serves only when the installed engine's pinned files hash as listed there (otherwise
+`projects_disabled`, with the reason). The engine is stdlib plus psycopg, which a Postgres relay already has.
+
+Once, after deploy steps 1-4:
+1. The administrator runs the engine's `BOOTSTRAP_SQL` (`synthetics/projectstore/postgres.py`): the schema
+   `projects` owned by `relay_owner`, in the relay's database.
+2. Install the engine at the pinned commit beside the relay (`pip install <noteling/synthetic checkout at the
+   PROJECTS_PIN commit>`), then with the owner file: `python -m relay --pg-conninfo-file owner.conninfo project
+   migrate`. Upgrading the engine means a new relay with a new pin: stop the copies, `project migrate`, start them.
+3. Per project, with the owner file: `project add TENANT NAME`, then `project grant TENANT NAME EMPLOYEE read|write`
+   for each employee (`project revoke`, `project list TENANT`). A project made by `project add` is closed: no token
+   of the tenant reads or writes it until it is granted.
+
+Each employee's home opts in with its own `company.json` (engine docs: `synthetics/remoteproject.py`), using the
+same relay token it already holds; the tenant and the employee come from that token only. The routes are the
+engine's contract: `GET /v1/project`, `GET /v1/project/<p>` and its `/state`, `/entries`, `/get`, `/search`,
+`/quote`; `POST /v1/project/<p>/append`; `POST /v1/runs/start|renew|end` (a session's run lease, 120 s, by the
+database's clock). They share the token check, the clock check and the rate bucket with the mail routes; a body
+is JSON of at most 512 KiB. `relay_app` can add to a project's log but never rewrite or erase it; grants, revokes
+and redaction are the owner's. A database that cannot serve a call answers `503 project_store_unavailable` (the
+engine's client reports `project_unreachable`); the driver's message, which can name the host and login, stays
+out of the answer. Not yet: the heads route and board wake, the employees' local mirror, push/pull of an existing
+single-box project (storage P4, P5).
+
 ## Acceptance: several copies, one killed (P0 r1 S4)
 `scripts/acceptance.py` checks the promise of §3.5 (no loss, no duplicates) with real `serve` copies:
 

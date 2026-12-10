@@ -34,7 +34,8 @@ lease expiry, hops, aliases, recipient pin; see docs/client.md).
 
 Run the suite: `./scripts/test.sh` (add `TELEMETRY_SRC=<telemetry checkout at the commit in relay/TELEMETRY_PIN>`
 to run the source-parity half, and `SYNTHETIC_SRC=<noteling/synthetic checkout with relay R3, b8258dd5 or later>`
-to run the client end-to-end tests against scratch homes).
+to run the client end-to-end tests against scratch homes; at the commit in relay/PROJECTS_PIN it also runs the
+project memory routes, docs/operating.md "Project memory").
 
 ### Routes (all need a `relay` bearer token; tenant and employee come only from the token)
 | route | does |
