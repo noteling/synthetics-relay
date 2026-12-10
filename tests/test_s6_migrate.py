@@ -352,6 +352,31 @@ class CliMigrateTest(unittest.TestCase):
         self.assertIn("not the legacy one", str(cm.exception))
         self.assertEqual(tree(self.legacy), before)
 
+    def test_data_nested_in_legacy_dir_refused(self):
+        # Codex 12-10 (event-10bf88ae): a --data directory inside the --from tree would write relay.sqlite3 into the
+        # legacy layout, which is only read.
+        before = tree(self.legacy)
+        for nested in (os.path.join(self.legacy, "new"), os.path.join(self.legacy, "tenants", "new")):
+            with self.subTest(nested=nested):
+                with self.assertRaises(SystemExit) as cm:
+                    self.run_cli("--data", nested, "migrate-legacy", "--from", self.legacy)
+                self.assertIn("not inside the legacy one", str(cm.exception))
+                self.assertFalse(os.path.exists(nested))
+        self.assertEqual(tree(self.legacy), before)
+
+    def test_data_nested_through_a_symlink_refused(self):
+        before = tree(self.legacy)
+        link = os.path.join(self.dir, "link")
+        os.symlink(self.legacy, link)
+        with self.assertRaises(SystemExit) as cm:
+            self.run_cli("--data", os.path.join(link, "new"), "migrate-legacy", "--from", self.legacy)
+        self.assertIn("not inside the legacy one", str(cm.exception))
+        self.assertEqual(tree(self.legacy), before)
+
+    def test_sibling_sharing_a_name_prefix_is_accepted(self):
+        text = self.run_cli("--data", self.legacy + "-new", "migrate-legacy", "--from", self.legacy)
+        self.assertTrue(text.rstrip().endswith("migrated 2 tenant(s)"))
+
     def test_bad_source_refused(self):
         with self.assertRaises(SystemExit) as cm:
             self.run_cli("--data", self.new, "migrate-legacy", "--from", os.path.join(self.dir, "nothing"))
