@@ -12,6 +12,7 @@ import os
 import re
 import secrets
 import socket
+import sys
 import threading
 import time
 from collections import namedtuple
@@ -21,6 +22,11 @@ from urllib.parse import parse_qs
 from . import projects, tenancy
 from .core import LEASE_S, MAILBOX_CAP, MESSAGE_RE, check_lease
 from .storage import open_storage
+from .storage.postgres import psycopg
+
+# q5: a database that cannot serve (the server is gone, the connection was terminated, the socket is missing) is an
+# outage: 503 with Retry-After on every route, never the server's bare 500. Any other driver error stays a 500 (a bug).
+STORE_DOWN = (psycopg.OperationalError,) if psycopg is not None else ()
 
 MAX_ENVELOPES = 50
 MAX_BYTES = 512 * 1024
@@ -210,6 +216,17 @@ class App(object):
             route = next((r for r in matches if r.method == method), None)
             if route is None:
                 return 405, {"error": "method not allowed"}, [("Allow", ", ".join(r.method for r in matches))]
+        try:
+            return self._serve(environ, route, method, path)
+        except STORE_DOWN as exc:
+            # The class name only: a driver's message can name the host and the login.
+            sys.stderr.write("relay: store unavailable (%s)\n" % type(exc).__name__)
+            if route.handler is None:
+                return 503, {"error": "project_store_unavailable",
+                             "message": "the project store could not serve this call"}, [("Retry-After", "5")]
+            return 503, {"error": "store unavailable"}, [("Retry-After", "5")]
+
+    def _serve(self, environ, route, method, path):
         try:
             scope = tenancy.scope_for(environ, self.control, route.auth, self.clock())
         except tenancy.AuthError as exc:

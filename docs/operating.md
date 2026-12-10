@@ -124,6 +124,12 @@ Postgres, `--pg-conninfo-file FILE` with the owner file.
 - **Rate limit and clock.** The per-token rate limit (20 requests/s, burst 20) is kept in the database, so all
   copies share it. `serve` refuses to start, and a running copy answers `503` until fixed, when its clock and the
   database's differ by more than 5 s (checked every minute; always 0 on one SQLite box).
+- **Database down.** When a copy cannot reach Postgres (the server is stopped, the connection was cut, the socket
+  is gone), every route answers `503` with `Retry-After: 5`: `store unavailable` on the mail routes,
+  `project_store_unavailable` on the project routes. The answer and the copy's stderr name only the driver's error
+  class, never its message (it can name the host and login). The next request after the database is back opens a
+  new connection. Any other database error is a bug and stays a `500`. A client still treats a 5xx on send as
+  uncertain (the copy may have committed before the connection broke).
 
 ## Upgrades
 The schema is versioned (`schema_migrations`: version, name, sha256 of its statements, time applied). SQLite: the
@@ -209,10 +215,10 @@ engine's contract: `GET /v1/project`, `GET /v1/project/<p>` and its `/state`, `/
 `/quote`; `POST /v1/project/<p>/append`; `POST /v1/runs/start|renew|end` (a session's run lease, 120 s, by the
 database's clock). They share the token check, the clock check and the rate bucket with the mail routes; a body
 is JSON of at most 512 KiB. `relay_app` can add to a project's log but never rewrite or erase it; grants, revokes
-and redaction are the owner's. A database that cannot serve a call answers `503 project_store_unavailable` (the
-engine's client reports `project_unreachable`); the driver's message, which can name the host and login, stays
-out of the answer. Not yet: the heads route and board wake, the employees' local mirror, push/pull of an existing
-single-box project (storage P4, P5).
+and redaction are the owner's. A database that cannot serve a call answers `503 project_store_unavailable`, whether
+it fails at the token check or inside the project call (the engine's client reports `project_unreachable`); the
+driver's message, which can name the host and login, stays out of the answer. Not yet: the heads route and board
+wake, the employees' local mirror, push/pull of an existing single-box project (storage P4, P5).
 
 ## Acceptance: several copies, one killed (P0 r1 S4)
 `scripts/acceptance.py` checks the promise of §3.5 (no loss, no duplicates) with real `serve` copies:
