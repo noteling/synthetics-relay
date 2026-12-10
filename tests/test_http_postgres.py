@@ -5,10 +5,10 @@ migration paths) is listed in SQLITE_ONLY with its reason and runs on SQLite onl
 import unittest
 
 from tests import (helpers, test_client_e2e, test_core, test_correlation, test_hop, test_isolation, test_s3_app,
-                   test_s4_faults, test_strict_ids)
+                   test_s4_faults, test_strict_ids, test_t2_team_ask)
 
 MODULES = (test_core, test_correlation, test_hop, test_isolation, test_strict_ids, test_client_e2e, test_s3_app,
-           test_s4_faults)
+           test_s4_faults, test_t2_team_ask)
 
 SQLITE_ONLY = {
     "AuthTest.test_token_shape_and_only_hash_stored": "reads the bytes of relay.sqlite3 (Postgres: "

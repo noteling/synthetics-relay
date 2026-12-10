@@ -23,7 +23,7 @@ import time
 from datetime import timedelta
 
 from .. import core, tenancy
-from ..core import Reject, canonical, correlate, valid_ack, validate_envelope
+from ..core import Reject, ack_event_ok, canonical, correlate, valid_ack, validate_envelope
 from ..tenancy import EMPLOYEE_RE, TENANT_ID_RE, _connect, format_ts
 from .base import LegacyLayout, SchemaError, Storage, TenantView
 
@@ -444,9 +444,9 @@ class SqliteTenant(TenantView):
                     results.append({"id": item["id"], "result": "ok"})
                     continue
                 accepted = item["result"] in ("accepted", "duplicate")
-                if accepted and (row[2] == "hop") != ("event_id" not in item) or (row[2] == "hop" and "plain" in item):
+                if accepted and not ack_event_ok(row[2], item):
                     # R4b: a hop is recorded on the asker's question, never an inbox event, so its ack has no
-                    # event_id; every other accepted ack names the recipient's event.
+                    # event_id; a team step names one only with plain (team ask T2); every other ack names one.
                     results.append({"id": item["id"], "result": "invalid"})
                     continue
                 if accepted:
