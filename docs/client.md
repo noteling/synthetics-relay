@@ -73,8 +73,42 @@ leaves the hop unacked (`hop_held`) and the relay lists it again once its lease 
 reconcile. Any other `invalid_state` is acked `rejected`. A held hop is leased while it waits, so it does not hold
 newer mail back.
 
+**Team asks across hosts (T2, synthetic feature `team_ask`, channel contract §4.3).** On one host a team ask is held
+by one member at a time: the engine claims it in the shared project log. A member whose home is on another host
+gets a *leg*: the asker's home lists it (`channel asks-out --member ...`) and this client sends it as a relay
+`message` with `team_ask: {project, ask}`. The asker's project log stays the only record; the relay keeps no ask
+table and there is no remote lock (team-ask P0 r0 ruling u1).
+
+- `remote_members` in the config lists the employees this client routes to other hosts. Only they get legs, and
+  asks-out is asked about them only (never "every member"). Empty or absent: this host sends no legs.
+- Asker side, after step 4: (a) sent legs are polled; `rejected` or `expired` → `channel ask-in` kind `failed`, which
+  the asker's home records as that member's pass (`leg_failed`), so "nobody could answer" still comes. (b) each new
+  leg is sent with an id derived from (tenant, home, project, ask, member), so a resend after a crash is a relay
+  duplicate, then recorded with `channel ask-leg` (`final`: the ask ended meanwhile, and the client stands the leg
+  down at once). A send the relay refuses for good is recorded and counted `leg_failed`. (c) each leg of an ask
+  that ended is stood down: a `team` envelope, step `handled`, then `ask-leg handled: true`.
+- Member side: a leg is fed with `team_ask: {project, ask, asker}` (asker = envelope `from`) and remembered by its
+  event. A reply to that event, addressed to the asker, goes out as a `team` envelope step `answer` (a text reply
+  is always an answer); a `team_pass` row (the member's `team_pass` with `event=`) goes out as step `pass`, never
+  as text (a pass for a leg the client doesn't know is acked `failed`, `unknown_leg`). A `handled` step from the
+  leg's asker runs `channel leg-handled`: the leg's event is consumed with no session (`leg_settled`), or `leg_late`
+  when a session already took it. A `handled` step from anyone else, or for a leg the client doesn't know, is
+  rejected `unknown_leg`.
+- Asker side inbound: a `team` step `answer` or `pass` goes to `channel ask-in` with `member` = the envelope's
+  `from`, which the relay authenticated; the asker's home checks that member has a leg. `recorded`/`duplicate` →
+  acked with no event. `late` (the ask had already ended): an answer is fed as a plain message (acked `plain`), a
+  pass is dropped.
+- A home without `team_ask` acks a leg or a `team` envelope `rejected: team_ask_unsupported`; the asker's client
+  then counts that leg `leg_failed`.
+
+The stand-down window: a remote member is stood down only if its session has not started before the asker's next
+pass and its own next pass. Between passes (your timer's interval) a member on another host may still spend one
+session on an ask someone else answered. Only the first answer is recorded; a later one reaches the asker as a plain
+message.
+
 **State.** The client keeps `inflight` (sent rows within their lease) and a hint map of inbound question events
-used only to fill a reply's `answers` hint. Hints older than 7 days (the relay's question expiry) are pruned on
+used only to fill a reply's `answers` hint, the legs it sent and is still polling (`legs`) and the legs fed to each
+member here (`legs_in`). Hints and `legs_in` entries older than 7 days (the relay's question expiry) are pruned on
 every pass.
 
 Known limits:
@@ -84,11 +118,5 @@ Known limits:
 - An inbound hop needs the home's `hop` feature; without it the hop is acked `rejected: hop_unsupported`.
 - A home without synthetic `reconcile.final` resends an expired message every 7 days with no notice
   (`reconcile_final_unsupported`); upgrade the home.
-- **Team asks across hosts (planned relay slice T2).** On one host a team ask is held by one member at a time: the
-  engine claims it atomically in the shared project log when a session starts. The engine never opens a network
-  connection, so across hosts it cannot claim from the relay synchronously. The relay will keep the ledger and
-  this client will tell each home, on its next pass, that an ask another host already holds is handled. A remote
-  member is therefore stood down only if its session has not started before that pass: in the window between two
-  passes (your timer's interval), two hosts can each spend one session on the same ask. Only one answer is
-  recorded: the relay will keep the first and refuse the other. There is no remote lock, by design (team-ask P0
-  r0 ruling u1).
+- **Team asks across hosts** need synthetic feature `team_ask` on both hosts' homes and this client on both hosts
+  (an older client feeds a leg as a plain message). See **Team asks across hosts** above.
