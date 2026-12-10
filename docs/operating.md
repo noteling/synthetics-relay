@@ -220,6 +220,25 @@ it fails at the token check or inside the project call (the engine's client repo
 driver's message, which can name the host and login, stays out of the answer. Not yet: the heads route and board
 wake, the employees' local mirror, push/pull of an existing single-box project (storage P4, P5).
 
+### The company log (storage P4b1)
+The company's people, delegations and policies live in the tenant's reserved project `company`
+(`GET /v1/company`, `/v1/company/state`, `/v1/company/entries`, `POST /v1/company/append`; the list route's
+`heads` carries `company`). Every token of the tenant reads it. A token writes it only as a session: a run it
+registered with `/v1/runs/start`, the company write grant, and itself as the author. The owner's writes are these
+commands, with the owner file:
+- `company add TENANT` once; then `company grant TENANT EMPLOYEE read|write`, `company revoke`, `company show`.
+- `company append TENANT FILE --by LABEL`: FILE is a JSON list of entries `[{kind, body}]` (person, alias,
+  retire, retract, policy, delegation children), written as `operator:LABEL`.
+- `company append-root TENANT FILE --by LABEL`: a root delegation. Make FILE on the computer that holds the human
+  message it cites: `synthetics --home H authority delegate ... --export FILE`, which checks the sources there and
+  records `verified_on`. The relay records `verified_on` as the owner's assertion and does not re-check it. The
+  owner_setup preset and a session's `worker.defaults` policy are refused here: a company has no single owner
+  computer, and the relay can't see a computer's workers.
+A home is refused company mode while its computer's own `company/memory.sqlite3` holds entries, until
+`projects push` (storage P4d) can move them; until then the owner re-enters people with `company append`.
+`relay_app` can add to the log (that is how sessions write), so the author of an entry, not the database role,
+is what marks it as the owner's: guard the relay copies' login as you guard the owner file.
+
 ## Acceptance: several copies, one killed (P0 r1 S4)
 `scripts/acceptance.py` checks the promise of §3.5 (no loss, no duplicates) with real `serve` copies:
 
