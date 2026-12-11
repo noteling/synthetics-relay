@@ -138,8 +138,9 @@ class OwnerCommands(Vouch):
         self.assertEqual(list(self.req("GET", "/v1/company/state", who=A2)[1]["vouches"]), [vid])
         self.assertEqual([a for a, _d in self.audit()], ["vouch_on"])
 
-    def test_project_migrate_reaches_the_p4c_schema(self):
-        self.assertEqual(self.cli("project", "migrate"), "project schema version 2\n")
+    def test_project_migrate_reaches_the_pinned_schema(self):
+        # Engine migration 3 (P5c, #255) narrows relay_app; the pinned engine is at schema version 3.
+        self.assertEqual(self.cli("project", "migrate"), "project schema version 3\n")
 
 
 class Captures(Vouch):

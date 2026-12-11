@@ -296,8 +296,10 @@ synthetics --home H roster company push --confirm /secure/dir/company.bundle    
   out of company mode.
 `relay_app` can add to the log (that is how sessions write). Since engine migration 2 (storage P4c, `project
 migrate` reports schema version 2) the database refuses it an entry authored `operator:*`, so owner entries come
-only from the owner login. The server still writes captures' `via` and `vouched_by` stamps as relay_app: guard the
-relay copies' login as you guard the owner file.
+only from the owner login. Since engine migration 3 (storage P5c, issue #255; schema version 3) relay_app can no
+longer make a project, write the project's settings (`meta`, such as the grants flag) or write an audit row other
+than an append's own; `project add` and `project import` need the owner file. The server still writes captures'
+`via` and `vouched_by` stamps as relay_app: guard the relay copies' login as you guard the owner file.
 
 ## Acceptance: several copies, one killed (P0 r1 S4)
 `scripts/acceptance.py` checks the promise of §3.5 (no loss, no duplicates) with real `serve` copies:
