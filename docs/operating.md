@@ -188,8 +188,12 @@ Use encrypted storage for the data volume if that matters.
 - **Pickup.** `FOR UPDATE SKIP LOCKED`: two copies picking up for one employee at once get different envelopes, and
   neither waits for the other.
 - **Tests.** `RELAY_TEST_PG_BIN=/path/to/postgres/bin ./scripts/test.sh` runs the Postgres tests on a private
-  cluster: initdb in a new 0700 directory under `/tmp`, a unix socket in that directory only, removed at exit. It
-  never connects to another Postgres. Without the variable, or without psycopg, those tests skip and say so.
+  cluster: initdb in a new 0700 directory `/tmp/<prefix>XXXX`, a unix socket in that directory only, removed at exit.
+  It never connects to another Postgres. Without the variable, or without psycopg, those tests skip and say so. The
+  prefix is `RELAY_TEST_PG_PREFIX` (1-6 lowercase letters, default `rpg`). Before initdb the directory gets
+  `owner.json` (the test process's pid and start time), the engine's format: if a test process is killed and leaves
+  its cluster running, `python -m tests.pgreap --prefix rpg` from a noteling/synthetic checkout lists it (a dry run)
+  and with `--apply` stops and removes it once its owner is gone, never by its name alone.
 
 ## Project memory (storage P3b; Postgres only)
 A relay on Postgres can also hold the company's project memory (team knowledge), so employees on several computers
@@ -292,8 +296,10 @@ synthetics --home H roster company push --confirm /secure/dir/company.bundle    
   out of company mode.
 `relay_app` can add to the log (that is how sessions write). Since engine migration 2 (storage P4c, `project
 migrate` reports schema version 2) the database refuses it an entry authored `operator:*`, so owner entries come
-only from the owner login. The server still writes captures' `via` and `vouched_by` stamps as relay_app: guard the
-relay copies' login as you guard the owner file.
+only from the owner login. Since engine migration 3 (storage P5c, issue #255; schema version 3) relay_app can no
+longer make a project, write the project's settings (`meta`, such as the grants flag) or write an audit row other
+than an append's own; `project add` and `project import` need the owner file. The server still writes captures'
+`via` and `vouched_by` stamps as relay_app: guard the relay copies' login as you guard the owner file.
 
 ## Acceptance: several copies, one killed (P0 r1 S4)
 `scripts/acceptance.py` checks the promise of §3.5 (no loss, no duplicates) with real `serve` copies:
