@@ -245,8 +245,23 @@ commands, with the owner file:
   (`vouch`, or a `retract` of it) written as `operator:LABEL`, plus an audit row (`vouch_on` / `vouch_off`) in the
   same transaction. The stamp is fixed at ingest: unvouching stops future stamps, and `redact` removes past sources.
   See the README's trust paragraph before granting one.
-A home is refused company mode while its computer's own `company/memory.sqlite3` holds entries, until
-`projects push` (storage P4d) can move them; until then the owner re-enters people with `company append`.
+A home is refused company mode while its computer's own `company/memory.sqlite3` holds entries. The owner carries
+that log here once (storage P4d), with every worker on that computer stopped:
+```
+synthetics --home H roster company push --out /secure/dir/company.bundle                       # on the computer
+python -m relay --pg-conninfo-file owner.conninfo company import TENANT /secure/dir/company.bundle --by LABEL
+synthetics --home H roster company push --confirm /secure/dir/company.bundle                   # company.json in place
+```
+- `company import TENANT FILE --by LABEL [--resume]` loads the bundle into the tenant's empty company log in one
+  transaction: entries as written, grants with their original `by`, idempotency keys. It writes one `import` audit
+  row with the bundle's sha256, the computer, and the roots whose `verified_on` is that computer's assertion (roots
+  written before P4b1; the push re-checked their sources there). A log that already has entries is refused;
+  `--resume` continues after the server's head when every entry already here equals the bundle's.
+- `--confirm` checks that the server, the bundle and the computer's log have the same head and that the mirror's fold
+  equals the bundle's, then renames `company/memory.sqlite3` to `memory.sqlite3.pushed-<head>-<utc>` (kept). A local
+  write since the push refuses: push again, then `company import ... --resume`. The bundle holds people and policy
+  data: delete it once `--confirm` says so.
+- Rollback: rename the `.pushed-*` file back to `company/memory.sqlite3` and remove the home's `company.json`.
 `relay_app` can add to the log (that is how sessions write). Since engine migration 2 (storage P4c, `project
 migrate` reports schema version 2) the database refuses it an entry authored `operator:*`, so owner entries come
 only from the owner login. The server still writes captures' `via` and `vouched_by` stamps as relay_app: guard the
