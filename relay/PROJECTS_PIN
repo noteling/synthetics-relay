@@ -13,10 +13,13 @@
 # P4b2 (engine PR #251, merge b9cfecea; same tree as its head ea5fa90b): the server re-checks a host's warrant
 # (POST /v1/company/recheck) and has no route that changes access; authority.py names the owner's relay commands in
 # its company_owner_only refusal (tests/test_p4b2_owner_access.py parses each one here). The file list is unchanged.
-commit b9cfeceae9e3f8699301a5330afab6919693922d
-file synthetics/authority.py 89732f4c24a7abb7010bb45ad092f7056b7fbc76d86dccc2e6b613b957085d83
+# P4d (engine PR #252, merge 6134befc; same tree as its head 9fc9194b): `company import` loads a host's
+# `roster company push` bundle; projectservice.import_bundle reads it with companypush.py, which joins the list.
+commit 6134befc3fa2527082a89f4ba464e3476da5fa3e
+file synthetics/authority.py f660fcc588f1f48bd89195f581ffedb211f79b23fe43bf10077efb90ba620ac6
+file synthetics/companypush.py d89c6d8516f19329c4d95d1a532bb0dc2fd9d084c4bd964aa9eaf3993059d8d8
 file synthetics/projectlog.py f39adc15a04eafc7d4b235633665124aa92dd189c557b181c147203e0faff145
 file synthetics/projects.py 69d710e3b97a5c1af566d70e66fc9a7762ff072091dd9c6bff80a25ba4632535
-file synthetics/projectservice.py f51a83c7ddbd86ea95e1357d6167bd03ae81b17b21b485440d9ab0ce5016f991
+file synthetics/projectservice.py f43a745d5d28b5c53e0319d45eaf0680a87312d2ce3694babcba2d83ddcc6901
 file synthetics/projectstore/postgres.py 34b95b31202ad5f2777273ae17aa0d0a62304b7e0f0bcbaef7237069694739d8
 file synthetics/roster.py f3811cc1ff1e898f3d4b5e81aa96522eadb8b63557e033e656937d66cfd6540e
