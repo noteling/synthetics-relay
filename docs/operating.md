@@ -208,6 +208,11 @@ Once, after deploy steps 1-4:
 3. Per project, with the owner file: `project add TENANT NAME`, then `project grant TENANT NAME EMPLOYEE read|write`
    for each employee (`project revoke`, `project list TENANT`). A project made by `project add` is closed: no token
    of the tenant reads or writes it until it is granted.
+4. To remove text from a project: `project redact TENANT NAME ENTRY --reason REASON` (storage P4b2). It empties a
+   source's bytes or a post's body and appends a tombstone with the old bytes' sha256 and size, the reason and
+   `operator:relay-owner`. The project's `redact_gen` moves, so each home's mirror rebuilds without the text.
+   Copies a home already received (board events, session transcripts) are not removed; for a post the command
+   prints this note.
 
 Each employee's home opts in with its own `company.json` (engine docs: `synthetics/remoteproject.py`), using the
 same relay token it already holds; the tenant and the employee come from that token only. The routes are the

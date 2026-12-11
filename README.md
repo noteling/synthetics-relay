@@ -95,6 +95,24 @@ then put words in a human's mouth. Grant it only to employees whose computers yo
 future stamps only; sources already stamped stay human, and `redact` is the remedy for them. Only the owner login
 vouches; no token can, and the relay copies' login can't write an owner entry.
 
+### Who changes access: only the owner (storage P4b2)
+On a company relay, only the owner's login changes who may read or write. That covers project grants and revokes,
+company grants and revokes, and redaction: `project grant`, `project revoke`, `project redact`, `company grant`
+and `company revoke`, run with the owner file. `relay_app`, the login the relay copies hold, can add to a log. It
+can never rewrite one or change who may read it. No token route grants, revokes or redacts.
+
+On an employee's computer in company mode, a session's `synthetics project grant`, `project redact`, `company
+grant` and `company revoke` are refused before anything is written. This holds even with a delegation. The
+refusal (`company_owner_only`) prints the owner's command to run here instead, for example `python -m relay
+--pg-conninfo-file owner.conninfo project redact TENANT P ENTRY --reason REASON`. The tests check that every
+command the pinned engine prints parses here.
+
+A session's other delegated actions still run on the host, and the host first re-checks the warrant on this server
+(`POST /v1/company/recheck`). In one transaction the server checks four things: the run is live and belongs to
+the token, every delegation in the chain is active in the company log, the first one gives the action to the
+token's employee, and the chain's parent link holds. If the server can't be reached, the host refuses the action.
+It never falls back to its own copy. The engine's docs/authority.md has the host's side.
+
 ### Operator CLI
 ```
 python -m relay --data DIR tenant add NAME | tenant list | tenant disable T

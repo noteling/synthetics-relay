@@ -386,6 +386,31 @@ def cmd_project_revoke(args, out, stdin):
     print("%s\t%s\t%s" % (args.project, args.employee, "revoked" if removed else "had no grant"), file=out)
 
 
+def cmd_project_redact(args, out, stdin):
+    """Storage P4b2 (ruling A): in company mode only the owner redacts. The engine refuses a session's `synthetics
+    project redact` on the host and prints this command (authority.COMPANY_OWNER_COMMANDS). A source's bytes or a
+    post's body are emptied and a `redact` tombstone {target, sha256, size, reason, by} is appended, author
+    operator:relay-owner; the projects row's redact_gen moves, so a host mirror rebuilds without the removed text."""
+    reason = (args.reason or "").strip()
+    if not reason or any(ord(ch) < 32 for ch in reason):
+        raise SystemExit("%s: --reason says why (one line, kept in the tombstone)" % args.cmd_name)
+    ps = _owner_project(args)
+    service = sys.modules[type(ps).__module__]
+    try:
+        res = ps.redact(args.entry, reason=reason, by="relay-owner")
+    except service.ProjectError as exc:
+        raise SystemExit("%s: %s" % (args.cmd_name, exc))
+    except service.pg.psycopg.Error as exc:  # the database refusing relay_app (no UPDATE on entries)
+        raise SystemExit("%s: refused by the database (%s: %s)" % (
+            args.cmd_name, type(exc).__name__, str(exc).splitlines()[0] if str(exc) else ""))
+    finally:
+        ps.close()
+    print("%s\t%s\tredacted %s\tsha256 %s\tsize %d" % (args.project, args.entry, res["kind"], res["sha256"],
+                                                       res["size"]), file=out)
+    if res.get("copies"):
+        print("note\t%s" % res["copies"]["note"], file=out)
+
+
 def cmd_project_list(args, out, stdin):
     service, conninfo = _engine(args)
     with service.pg.PostgresRunRegister(conninfo, args.tenant) as reg:
@@ -630,6 +655,9 @@ def parser():
     t.add_argument("mode", choices=["read", "write"]); t.set_defaults(func=cmd_project_grant, cmd_name="project grant")
     t = project.add_parser("revoke"); t.add_argument("tenant"); t.add_argument("project"); t.add_argument("employee")
     t.set_defaults(func=cmd_project_revoke, cmd_name="project revoke")
+    t = project.add_parser("redact", help="empty a source's bytes or a post's body; leaves a hash tombstone")
+    t.add_argument("tenant"); t.add_argument("project"); t.add_argument("entry")
+    t.add_argument("--reason", required=True); t.set_defaults(func=cmd_project_redact, cmd_name="project redact")
     t = project.add_parser("list"); t.add_argument("tenant")
     t.set_defaults(func=cmd_project_list, cmd_name="project list")
 
