@@ -213,6 +213,22 @@ Once, after deploy steps 1-4:
    `operator:relay-owner`. The project's `redact_gen` moves, so each home's mirror rebuilds without the text.
    Copies a home already received (board events, session transcripts) are not removed; for a post the command
    prints this note.
+5. To carry a computer's own project log here (storage P5a): a home is refused company mode while any
+   `projects/*/memory.sqlite3` on its computer holds entries. With every worker on that computer stopped, per project:
+   ```
+   synthetics --home H project push P --out /secure/dir/P.bundle                                   # on the computer
+   python -m relay --pg-conninfo-file owner.conninfo project import TENANT P /secure/dir/P.bundle --by LABEL
+   synthetics --home H project push P --confirm /secure/dir/P.bundle                               # company.json in place
+   ```
+   `project import TENANT P FILE --by LABEL [--resume]` reads the bundle first and refuses one for another project
+   before anything is made. It makes P if it is missing, closed exactly as `project add` does: a project that was still
+   open on the computer (no grant yet) arrives closed, and only the grants the bundle carries let tokens in. Then, in
+   one transaction, it loads entries as written, source bytes, grants with their original `by` and idempotency keys,
+   checks the fold, and writes one `import` audit row with the bundle's sha256 and the computer. A log that already
+   has entries is refused; `--resume` continues after the server's head when every entry already here equals the
+   bundle's. `--confirm` renames the computer's file to `memory.sqlite3.pushed-<head>-<utc>` (kept); it prints the
+   rollback. Push every project before `roster company push --confirm`, which refuses while one is unpushed. The
+   bundle holds the project's text: delete it once `--confirm` says so.
 
 Each employee's home opts in with its own `company.json` (engine docs: `synthetics/remoteproject.py`), using the
 same relay token it already holds; the tenant and the employee come from that token only. The routes are the

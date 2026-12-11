@@ -353,17 +353,58 @@ def cmd_project_add(args, out, stdin):
     """Makes the project closed: its grants are enforced from the start, so no token of the tenant reads or writes
     it until `project grant` (a single-box project is open until its first grant; a company one never is)."""
     ps = _owner_project(args, create=True)
+    service = sys.modules[type(ps).__module__]
     try:
-        at = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
-
-        def close_it(be):
-            if be.meta_get("grants") != "on":
-                be.meta_put("grants", "on")
-                be.audit(at, "grants_on", json.dumps({"by": "relay-owner"}, sort_keys=True))
-        ps._warranted(None, close_it)
+        if not hasattr(service, "make_closed"):
+            raise SystemExit("%s: the engine at PROJECTS_PIN has no make_closed (storage P5a)" % args.cmd_name)
+        service.make_closed(ps, by="relay-owner")
     finally:
         ps.close()
     print("%s\t%s\tclosed until project grant" % (args.tenant, args.project), file=out)
+
+
+# ---- a host's own project log, carried here (storage P5a, engine `project push P`) -------------------------------
+# Step 2 of three: the host's owner wrote the bundle with `synthetics project push P --out FILE`; this checks it names
+# project P, makes P if it is missing, closed as `project add` does (a host's project still open before its first
+# grant arrives closed), then loads it into P's empty log on the owner login, in one transaction with one `import`
+# audit row (the bundle sha256, the pushing host). --resume continues after the server's head when every entry already
+# here equals the bundle's. Then the host runs `project push P --confirm FILE`.
+def cmd_project_import(args, out, stdin):
+    by = _by(args)
+    service, _conninfo = _engine(args)
+    if not hasattr(service, "import_project_bundle") or not hasattr(service, "make_closed"):
+        raise SystemExit("%s: the engine at PROJECTS_PIN has no project import (storage P5a)" % args.cmd_name)
+    from synthetics import projectpush
+    if not service.PROJECT_NAME.fullmatch(args.project) or args.project == "company":
+        raise SystemExit("%s: a project name is 1-64 of a-z 0-9 _ - (not company)" % args.cmd_name)
+    try:
+        project = projectpush.read_bundle(args.file)["header"].get("project")
+    except service.ProjectError as exc:
+        raise SystemExit("%s: %s" % (args.cmd_name, exc))
+    except OSError as exc:
+        raise SystemExit("%s: %s is not readable (%s)" % (args.cmd_name, args.file, type(exc).__name__))
+    if project != args.project:
+        raise SystemExit("%s: bad_bundle: the bundle is project %s's, not %s's; nothing was made or imported"
+                         % (args.cmd_name, project, args.project))
+    ps = None
+    try:  # one handler for making, closing and loading P: the database refuses a login that is not the owner's
+        ps = _owner_project(args, create=True)
+        service.make_closed(ps, by="operator:%s" % by)
+        res = service.import_project_bundle(ps, args.file, by=by, resume=args.resume)
+    except service.ProjectError as exc:
+        raise SystemExit("%s: %s" % (args.cmd_name, exc))
+    except OSError as exc:
+        raise SystemExit("%s: %s is not readable (%s)" % (args.cmd_name, args.file, type(exc).__name__))
+    except service.pg.psycopg.Error as exc:
+        raise SystemExit("%s: refused by the database (%s: %s); nothing was imported" % (
+            args.cmd_name, type(exc).__name__, str(exc).splitlines()[0] if str(exc) else ""))
+    finally:
+        if ps is not None:
+            ps.close()
+    print("%s\timported %d\thead %d\tresumed from %d\tgrants %d\tkeys %d\t%s\tfold %s\tbundle %s"
+          % (res["project"], res["imported"], res["head"], res["resumed_from"], res["grants"], res["keys"],
+             "closed" if res["grants_enforced"] else "OPEN", res["fold_sha256"][:12], res["bundle_sha256"]), file=out)
+    print("next, on the host: synthetics project push %s --confirm FILE" % res["project"], file=out)
 
 
 def cmd_project_grant(args, out, stdin):
@@ -678,6 +719,12 @@ def parser():
     t.set_defaults(func=cmd_project_migrate, cmd_name="project migrate")
     t = project.add_parser("add"); t.add_argument("tenant"); t.add_argument("project")
     t.set_defaults(func=cmd_project_add, cmd_name="project add")
+    t = project.add_parser("import", help="FILE: a bundle from `synthetics project push P --out` (storage P5a); "
+                                          "makes P closed if missing, into an empty log or --resume over an equal "
+                                          "prefix")
+    t.add_argument("tenant"); t.add_argument("project"); t.add_argument("file"); t.add_argument("--by", required=True)
+    t.add_argument("--resume", action="store_true")
+    t.set_defaults(func=cmd_project_import, cmd_name="project import")
     t = project.add_parser("grant"); t.add_argument("tenant"); t.add_argument("project"); t.add_argument("employee")
     t.add_argument("mode", choices=["read", "write"]); t.set_defaults(func=cmd_project_grant, cmd_name="project grant")
     t = project.add_parser("revoke"); t.add_argument("tenant"); t.add_argument("project"); t.add_argument("employee")
