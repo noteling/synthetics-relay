@@ -311,8 +311,10 @@ def _engine(args):
 
 def _owner_project(args, create=False):
     """The project as the owner sees it (relay_owner): the tenant must exist, and so must the project unless
-    create."""
+    create. Opened through the engine's public open_server_project (storage OSP)."""
     service, conninfo = _engine(args)
+    if not hasattr(service, "open_server_project"):
+        raise SystemExit("%s: the engine at PROJECTS_PIN has no open_server_project (storage OSP)" % args.cmd_name)
     name = args.project
     if not service.PROJECT_NAME.fullmatch(name) or name == "company":
         raise SystemExit("%s: a project name is 1-64 of a-z 0-9 _ - (not company)" % args.cmd_name)
@@ -321,15 +323,14 @@ def _owner_project(args, create=False):
         return any(t["id"] == args.tenant for t in c.tenants())
     if not _with_control(args, known):
         raise SystemExit("%s: no such tenant" % args.cmd_name)
-    pg = service.pg
     try:
-        be = pg.PostgresProjectBackend(conninfo, args.tenant, name, create=create)
-    except pg.SchemaError as exc:
+        return service.open_server_project(conninfo, args.tenant, name, create=create)
+    except service.pg.SchemaError as exc:
         raise SystemExit("%s: %s" % (args.cmd_name, exc))
-    if not be._one("SELECT 1 FROM projects WHERE tenant_id = %s AND name = %s", (args.tenant, name)):
-        be.close()
+    except service.ProjectError as exc:  # bad_project: the name check above already refuses it
+        raise SystemExit("%s: %s" % (args.cmd_name, exc))
+    except LookupError:
         raise SystemExit("%s: no project %s (project add makes it)" % (args.cmd_name, name))
-    return service._ServerProject(be, name)
 
 
 def cmd_project_migrate(args, out, stdin):
@@ -391,6 +392,7 @@ def cmd_project_import(args, out, stdin):
         ps = _owner_project(args, create=True)
         service.make_closed(ps, by="operator:%s" % by)
         res = service.import_project_bundle(ps, args.file, by=by, resume=args.resume)
+        granted = len(ps.grants())  # the project's grants now, not only those this bundle added (a resume adds none)
     except service.ProjectError as exc:
         raise SystemExit("%s: %s" % (args.cmd_name, exc))
     except OSError as exc:
@@ -404,7 +406,13 @@ def cmd_project_import(args, out, stdin):
     print("%s\timported %d\thead %d\tresumed from %d\tgrants %d\tkeys %d\t%s\tfold %s\tbundle %s"
           % (res["project"], res["imported"], res["head"], res["resumed_from"], res["grants"], res["keys"],
              "closed" if res["grants_enforced"] else "OPEN", res["fold_sha256"][:12], res["bundle_sha256"]), file=out)
-    print("next, on the host: synthetics project push %s --confirm FILE" % res["project"], file=out)
+    if res["grants_enforced"] and not granted:
+        # OSP o3(i): closed with no grant, no token reads P, so the host's --confirm can't see the imported head.
+        print("next, here: relay project grant %s %s EMPLOYEE write for each employee that works on it (no one can "
+              "read it yet); then, on the host: synthetics project push %s --confirm FILE"
+              % (args.tenant, res["project"], res["project"]), file=out)
+    else:
+        print("next, on the host: synthetics project push %s --confirm FILE" % res["project"], file=out)
 
 
 # ---- back to a single box (storage P5b, engine `project pull` / `roster company pull`) ----------------------------
