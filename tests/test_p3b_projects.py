@@ -126,7 +126,8 @@ class Pin(unittest.TestCase):
         commit, files = projects.read_pin()
         self.assertRegex(commit, r"^[0-9a-f]{40}$")
         self.assertEqual(sorted(files), ["synthetics/authority.py", "synthetics/companypush.py",
-                                         "synthetics/projectlog.py", "synthetics/projects.py",
+                                         "synthetics/projectlog.py", "synthetics/projectpush.py",
+                                         "synthetics/projects.py",
                                          "synthetics/projectservice.py", "synthetics/projectstore/postgres.py",
                                          "synthetics/roster.py"])
         for digest in files.values():
