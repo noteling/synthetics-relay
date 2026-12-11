@@ -15,11 +15,15 @@
 # its company_owner_only refusal (tests/test_p4b2_owner_access.py parses each one here). The file list is unchanged.
 # P4d (engine PR #252, merge 6134befc; same tree as its head 9fc9194b): `company import` loads a host's
 # `roster company push` bundle; projectservice.import_bundle reads it with companypush.py, which joins the list.
-commit 6134befc3fa2527082a89f4ba464e3476da5fa3e
-file synthetics/authority.py f660fcc588f1f48bd89195f581ffedb211f79b23fe43bf10077efb90ba620ac6
-file synthetics/companypush.py d89c6d8516f19329c4d95d1a532bb0dc2fd9d084c4bd964aa9eaf3993059d8d8
+# P5a (engine PR #256, merge 59f6870; same tree as its head 58552682): `project import` loads a host's `project push`
+# bundle with projectservice.import_project_bundle, which reads it with projectpush.py (joins the list); `project add`
+# and `project import` close a project with the public make_closed instead of _ServerProject._warranted.
+commit 59f6870e7f70a3da6c06d98988cc41f74af213e8
+file synthetics/authority.py 42f67065416816ef4c2faa839e02663d25a9dde1364f3bb41bc2fa4e4636869c
+file synthetics/companypush.py 7705356095efacf3fe1f7090f93cd01d342f31c323bcb13debaa6d347ea26c1b
 file synthetics/projectlog.py f39adc15a04eafc7d4b235633665124aa92dd189c557b181c147203e0faff145
+file synthetics/projectpush.py da44941f311d9fca2677bf8470c7c51b50ee1a07b62e72c60e670d84515e53b0
 file synthetics/projects.py 69d710e3b97a5c1af566d70e66fc9a7762ff072091dd9c6bff80a25ba4632535
-file synthetics/projectservice.py f43a745d5d28b5c53e0319d45eaf0680a87312d2ce3694babcba2d83ddcc6901
+file synthetics/projectservice.py 3066e5c217fa38e4f9ee75b0ff709669f49ab178809fab30384a6516109599b7
 file synthetics/projectstore/postgres.py 34b95b31202ad5f2777273ae17aa0d0a62304b7e0f0bcbaef7237069694739d8
-file synthetics/roster.py f3811cc1ff1e898f3d4b5e81aa96522eadb8b63557e033e656937d66cfd6540e
+file synthetics/roster.py b41713e8d05c2358fd64002bcfbfccf2445697621cb1692b68521338a92de976
