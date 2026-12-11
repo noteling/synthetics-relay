@@ -10,10 +10,13 @@
 # P4c (engine PR #250, merge b2b51f6; same tree as its head 4e3be6c9): the owner's vouch. The server stamps
 # capture.vouched_by at ingest, the fold counts a vouched capture as human, and migration 2 stops relay_app from
 # writing an operator:* entry. The file list is unchanged.
-commit b2b51f6bca8751033437a1afb027cb3b7d911870
-file synthetics/authority.py 059b7b7d8aff03a74043d90394e6630b943e300e4b309e0a8586857016986588
+# P4b2 (engine PR #251, merge b9cfecea; same tree as its head ea5fa90b): the server re-checks a host's warrant
+# (POST /v1/company/recheck) and has no route that changes access; authority.py names the owner's relay commands in
+# its company_owner_only refusal (tests/test_p4b2_owner_access.py parses each one here). The file list is unchanged.
+commit b9cfeceae9e3f8699301a5330afab6919693922d
+file synthetics/authority.py 89732f4c24a7abb7010bb45ad092f7056b7fbc76d86dccc2e6b613b957085d83
 file synthetics/projectlog.py f39adc15a04eafc7d4b235633665124aa92dd189c557b181c147203e0faff145
 file synthetics/projects.py 69d710e3b97a5c1af566d70e66fc9a7762ff072091dd9c6bff80a25ba4632535
-file synthetics/projectservice.py ff56ed1bbff3fbb0991582c6bdcc66d78a7788c74c2b10b9eb91cdb94d51b34c
+file synthetics/projectservice.py f51a83c7ddbd86ea95e1357d6167bd03ae81b17b21b485440d9ab0ce5016f991
 file synthetics/projectstore/postgres.py 34b95b31202ad5f2777273ae17aa0d0a62304b7e0f0bcbaef7237069694739d8
 file synthetics/roster.py f3811cc1ff1e898f3d4b5e81aa96522eadb8b63557e033e656937d66cfd6540e
