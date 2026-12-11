@@ -407,6 +407,41 @@ def cmd_project_import(args, out, stdin):
     print("next, on the host: synthetics project push %s --confirm FILE" % res["project"], file=out)
 
 
+# ---- back to a single box (storage P5b, engine `project pull` / `roster company pull`) ----------------------------
+# The late rollback, Satchel or leaving a server: the owner writes the server's log as a bundle (the format of the
+# host's own push, redactions applied, grants with their original by, keys) to a new 0600 file outside any git work
+# tree; on the host, with company.json removed from every home, `synthetics project pull P --from FILE` (or `roster
+# company pull --from FILE`) loads it into an empty local log. A read: nothing is written on the server.
+PULL_NEXT = "next, on the host (every home out of company mode): "
+
+
+def _export_refused(args, service, exc):
+    if isinstance(exc, service.ProjectError):
+        return SystemExit("%s: %s" % (args.cmd_name, exc))
+    if isinstance(exc, OSError):
+        return SystemExit("%s: %s is not writable (%s)" % (args.cmd_name, args.out, type(exc).__name__))
+    return SystemExit("%s: refused by the database (%s: %s); no file was written" % (
+        args.cmd_name, type(exc).__name__, str(exc).splitlines()[0] if str(exc) else ""))
+
+
+def cmd_project_export(args, out, stdin):
+    service, _conninfo = _engine(args)
+    if not hasattr(service, "export_project_bundle"):
+        raise SystemExit("%s: the engine at PROJECTS_PIN has no project export (storage P5b)" % args.cmd_name)
+    ps = _owner_project(args)
+    try:
+        res = service.export_project_bundle(ps, args.out)
+    except (service.ProjectError, OSError, service.pg.psycopg.Error) as exc:
+        raise _export_refused(args, service, exc)
+    finally:
+        ps.close()
+    c = res["counts"]
+    print("%s\texported %d\thead %d\tgrants %d\tkeys %d\t%s\tfold %s\tbundle %s"
+          % (res["project"], c["entries"], res["head"], c["grants"], c["keys"],
+             "closed" if res["grants_enforced"] else "OPEN", res["fold_sha256"][:12], res["bundle_sha256"]), file=out)
+    print(PULL_NEXT + "synthetics project pull %s --from FILE" % res["project"], file=out)
+
+
 def cmd_project_grant(args, out, stdin):
     ps = _owner_project(args)
     try:
@@ -593,6 +628,23 @@ def cmd_company_import(args, out, stdin):
     print("next, on the host: synthetics roster company push --confirm FILE", file=out)
 
 
+def cmd_company_export(args, out, stdin):
+    service, cs = _owner_company(args)
+    try:
+        if not hasattr(service, "export_company_bundle"):
+            raise SystemExit("%s: the engine at PROJECTS_PIN has no company export (storage P5b)" % args.cmd_name)
+        res = service.export_company_bundle(cs, args.out)
+    except (service.ProjectError, OSError, service.pg.psycopg.Error) as exc:
+        raise _export_refused(args, service, exc)
+    finally:
+        cs.close()
+    c = res["counts"]
+    print("company\texported %d\thead %d\tgrants %d\tkeys %d\tfold %s\tbundle %s"
+          % (c["entries"], res["head"], c["grants"], c["keys"], res["fold_sha256"][:12], res["bundle_sha256"]),
+          file=out)
+    print(PULL_NEXT + "synthetics roster company pull --from FILE", file=out)
+
+
 # ---- the owner's vouch (storage P4c, engine PR #250) -------------------------------------------------------------
 # `company vouch TENANT P X` lets employee X's authenticated captures claiming role human, sent through X's token's
 # ingest route in project P, count as human sources (they can ground intents). It is a company-log entry `vouch`
@@ -725,6 +777,10 @@ def parser():
     t.add_argument("tenant"); t.add_argument("project"); t.add_argument("file"); t.add_argument("--by", required=True)
     t.add_argument("--resume", action="store_true")
     t.set_defaults(func=cmd_project_import, cmd_name="project import")
+    t = project.add_parser("export", help="write P's log as a bundle for `synthetics project pull P --from FILE` "
+                                          "(storage P5b); a new 0600 file outside any git work tree")
+    t.add_argument("tenant"); t.add_argument("project"); t.add_argument("--out", required=True, metavar="FILE")
+    t.set_defaults(func=cmd_project_export, cmd_name="project export")
     t = project.add_parser("grant"); t.add_argument("tenant"); t.add_argument("project"); t.add_argument("employee")
     t.add_argument("mode", choices=["read", "write"]); t.set_defaults(func=cmd_project_grant, cmd_name="project grant")
     t = project.add_parser("revoke"); t.add_argument("tenant"); t.add_argument("project"); t.add_argument("employee")
@@ -754,6 +810,10 @@ def parser():
     t.add_argument("tenant"); t.add_argument("file"); t.add_argument("--by", required=True)
     t.add_argument("--resume", action="store_true")
     t.set_defaults(func=cmd_company_import, cmd_name="company import")
+    t = company.add_parser("export", help="write the company log as a bundle for `synthetics roster company pull "
+                                          "--from FILE` (storage P5b); a new 0600 file outside any git work tree")
+    t.add_argument("tenant"); t.add_argument("--out", required=True, metavar="FILE")
+    t.set_defaults(func=cmd_company_export, cmd_name="company export")
     t = company.add_parser("show"); t.add_argument("tenant")
     t.set_defaults(func=cmd_company_show, cmd_name="company show")
     t = company.add_parser("vouch", help="employee X's authenticated human captures in project P count as human "
