@@ -229,6 +229,15 @@ Once, after deploy steps 1-4:
    bundle's. `--confirm` renames the computer's file to `memory.sqlite3.pushed-<head>-<utc>` (kept); it prints the
    rollback. Push every project before `roster company push --confirm`, which refuses while one is unpushed. The
    bundle holds the project's text: delete it once `--confirm` says so.
+6. To carry a project back to a single computer (storage P5b: a late rollback, Satchel, or leaving the server):
+   ```
+   python -m relay --pg-conninfo-file owner.conninfo project export TENANT P --out /secure/dir/P.bundle
+   synthetics --home H project pull P --from /secure/dir/P.bundle            # every home out of company mode
+   ```
+   `project export` writes P's log in the format of the computer's own push: entries as written, source bytes with
+   the server's redactions applied (a redacted text is not in the file), grants with their original `by`, keys. The
+   file is new, 0600 and refused inside a git work tree or over an existing file; an empty log is refused. It is a
+   read: nothing is written on the server. `project pull` loads it into an empty local log. Delete the bundle after.
 
 Each employee's home opts in with its own `company.json` (engine docs: `synthetics/remoteproject.py`), using the
 same relay token it already holds; the tenant and the employee come from that token only. The routes are the
@@ -239,7 +248,7 @@ is JSON of at most 512 KiB. `relay_app` can add to a project's log but never rew
 and redaction are the owner's. A database that cannot serve a call answers `503 project_store_unavailable`, whether
 it fails at the token check or inside the project call (the engine's client reports `project_unreachable`); the
 driver's message, which can name the host and login, stays out of the answer. Not yet: the heads route and board
-wake, the employees' local mirror, push/pull of an existing single-box project (storage P4, P5).
+wake, the employees' local mirror. Push and pull of a single-box project: items 5 and 6 above.
 
 ### The company log (storage P4b1)
 The company's people, delegations and policies live in the tenant's reserved project `company`
@@ -278,6 +287,9 @@ synthetics --home H roster company push --confirm /secure/dir/company.bundle    
   write since the push refuses: push again, then `company import ... --resume`. The bundle holds people and policy
   data: delete it once `--confirm` says so.
 - Rollback: rename the `.pushed-*` file back to `company/memory.sqlite3` and remove the home's `company.json`.
+  After writes on the server, bring the log back instead (storage P5b): `company export TENANT --out FILE` (owner
+  file; same rules as `project export`), then `synthetics --home H roster company pull --from FILE` with every home
+  out of company mode.
 `relay_app` can add to the log (that is how sessions write). Since engine migration 2 (storage P4c, `project
 migrate` reports schema version 2) the database refuses it an entry authored `operator:*`, so owner entries come
 only from the owner login. The server still writes captures' `via` and `vouched_by` stamps as relay_app: guard the
