@@ -75,7 +75,10 @@ def free_port():
 
 
 class Copy(object):
-    """One `serve --insecure-dev` process; generation counts restarts."""
+    """One `serve --insecure-dev` process; generation counts restarts. pythonpath: more import roots after the
+    relay's (PA1, scripts/acceptance_projects.py: the engine, so the copy serves project memory)."""
+
+    pythonpath = ()
 
     def __init__(self, n, conninfo_file, lease_s, logdir):
         self.n, self.conninfo_file, self.lease_s, self.logdir = n, conninfo_file, lease_s, logdir
@@ -90,7 +93,7 @@ class Copy(object):
 
     def start(self, fault=None, marker=None):
         env = {k: v for k, v in os.environ.items() if k not in FAULT_VARS.values()}
-        env["PYTHONPATH"] = ROOT
+        env["PYTHONPATH"] = os.pathsep.join((ROOT,) + tuple(self.pythonpath))
         if fault:
             env[FAULT_VARS[fault]] = marker
         self.generation += 1

@@ -54,7 +54,12 @@ STATUS = {200: "200 OK", 400: "400 Bad Request", 401: "401 Unauthorized", 403: "
 # A hook fires once per copy: right after the pickup (or send) transaction commits, the copy writes the marker
 # (the ids it just leased or stored, and its pid) and that request waits, so the harness can SIGKILL the copy
 # between the commit and the response.
-FAULT_ENV = (("pickup", "RELAY_TEST_PAUSE_AFTER_PICKUP"), ("send", "RELAY_TEST_PAUSE_AFTER_SEND"))
+# Storage P6 (PA1, scripts/acceptance_projects.py): project_append fires the same way after a POST
+# /v1/project/<p>/append answered 200 with new entries (its committed ids); a keyed replay commits nothing and never
+# fires it. Company-log appends are the owner's CLI in PA1 and have no hook.
+FAULT_ENV = (("pickup", "RELAY_TEST_PAUSE_AFTER_PICKUP"), ("send", "RELAY_TEST_PAUSE_AFTER_SEND"),
+             ("project_append", "RELAY_TEST_PAUSE_AFTER_PROJECT_APPEND"))
+PROJECT_APPEND_RE = re.compile(r"^/v1/project/[^/]+/append$")
 
 # P0 r1 §5 (Q6): a copy whose clock is more than this far from the database's stops serving until it is back.
 MAX_SKEW_S = 5.0
@@ -242,7 +247,12 @@ class App(object):
                 return 429, {"error": "rate limited"}, [("Retry-After", str(wait))]
             self.control.touch(scope.token["token_id"], now)
             if route.handler is None:
-                return self.projects.serve(scope, method, path, environ, _query(environ), MAX_BYTES)
+                status, payload, headers = self.projects.serve(scope, method, path, environ, _query(environ),
+                                                               MAX_BYTES)
+                if (status == 200 and method == "POST" and PROJECT_APPEND_RE.match(path)
+                        and isinstance(payload, dict) and not payload.get("replayed")):
+                    self.fault("project_append", list(payload.get("ids") or []))
+                return status, payload, headers
             scope.store.sweep(now)
             return 200, route.handler(self, scope, environ), []
         except HTTPError as exc:
