@@ -2,27 +2,68 @@
 
 RELAY_TEST_PG_BIN names a directory with initdb, pg_ctl and postgres (for example Postgres.app's
 /Applications/Postgres.app/Contents/Versions/18/bin). The first test that needs it starts one cluster for the whole
-test process: created with initdb in a new 0700 directory under /tmp, owned by the user running the tests, listening
-on a unix socket in that directory only (listen_addresses=''), trust auth on that socket. It is stopped and removed
-when the process exits. It never connects to any other Postgres on the machine.
+test process: created with initdb in a new 0700 directory /tmp/<prefix>XXXX, owned by the user running the tests,
+listening on a unix socket in that directory only (listen_addresses=''), trust auth on that socket. It is stopped and
+removed when the process exits. It never connects to any other Postgres on the machine.
+
+The prefix is RELAY_TEST_PG_PREFIX (1-6 lowercase letters; default "rpg"), so a gate's clusters can be told from
+another person's. Before initdb the directory gets owner.json ({pid, started, created}: this process's pid, its start
+time as `ps -o lstart=` prints it, and the UTC time), the same file the engine's tests/pgcluster.py writes (storage
+P5c, ruling b1). A test process that is killed never runs its exit hook; `python -m tests.pgreap --prefix rpg` from a
+noteling/synthetic checkout uses the file to stop and remove such a cluster once its owner is gone, never by its name
+alone.
 
 Without RELAY_TEST_PG_BIN, or without psycopg, the Postgres tests skip, and say so once on stderr.
 """
 import atexit
 import itertools
+import json
 import os
+import re
 import shutil
 import subprocess
 import sys
 import tempfile
 import unittest
+from datetime import datetime, timezone
 
 from relay.storage import postgres as pg_backend
 
 ADMIN = "relay_admin"
+TMP = "/tmp"  # short: a unix socket path is limited to ~100 bytes
+PREFIX_ENV = "RELAY_TEST_PG_PREFIX"
+DEFAULT_PREFIX = "rpg"
+OWNER_FILE = "owner.json"
+_PREFIX_RE = re.compile(r"^[a-z]{1,6}$")
 _cluster = None
 _warned = []
 _numbers = itertools.count(1)
+
+
+def prefix():
+    """The cluster directory prefix: $RELAY_TEST_PG_PREFIX, else "rpg". 1-6 lowercase letters, or RuntimeError."""
+    value = os.environ.get(PREFIX_ENV, DEFAULT_PREFIX)
+    if not _PREFIX_RE.match(value):
+        raise RuntimeError("%s must be 1-6 lowercase letters (a-z), not %r" % (PREFIX_ENV, value))
+    return value
+
+
+def _process_start(pid):
+    res = subprocess.run(["ps", "-o", "lstart=", "-p", str(int(pid))], stdin=subprocess.DEVNULL,
+                         stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, universal_newlines=True)
+    out = " ".join(res.stdout.split())
+    return out if res.returncode == 0 and out else None
+
+
+def write_owner(root):
+    """Write <root>/owner.json (0600, never over an existing file) naming this process as the cluster's owner."""
+    pid = os.getpid()
+    rec = {"pid": pid, "started": _process_start(pid),
+           "created": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")}
+    fd = os.open(os.path.join(root, OWNER_FILE), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    with os.fdopen(fd, "w", encoding="utf-8") as fh:
+        json.dump(rec, fh)
+    return rec
 
 
 def skip_reason():
@@ -47,8 +88,9 @@ def require():
 class Cluster(object):
     def __init__(self, bindir):
         self.bindir = bindir
-        self.root = tempfile.mkdtemp(prefix="rpg", dir="/tmp")   # short: a unix socket path is limited to ~100 bytes
+        self.root = tempfile.mkdtemp(prefix=prefix(), dir=TMP)
         os.chmod(self.root, 0o700)
+        write_owner(self.root)  # before initdb: a cluster whose process dies can be reaped (engine tests/pgreap.py)
         self.data = os.path.join(self.root, "data")
         self.log = os.path.join(self.root, "server.log")
         self.started = False
