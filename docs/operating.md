@@ -323,6 +323,32 @@ sender holds its last batch until the send kill is armed, so both kills happen a
 It prints a JSON report and `ACCEPTANCE PASS` or `ACCEPTANCE FAIL` (exit 0 only on pass).
 `tests/test_s4_faults.py` runs it at a small size when `RELAY_TEST_PG_BIN` is set.
 
-The kills use two test hooks, `RELAY_TEST_PAUSE_AFTER_PICKUP` and `RELAY_TEST_PAUSE_AFTER_SEND` (each names a
-marker file). `serve` refuses to start with either one set unless `--insecure-dev` is given, and `make_app` never
-reads them. Never set them on a real relay.
+The kills use test hooks, `RELAY_TEST_PAUSE_AFTER_PICKUP`, `RELAY_TEST_PAUSE_AFTER_SEND` and (PA1 below)
+`RELAY_TEST_PAUSE_AFTER_PROJECT_APPEND` (each names a marker file). `serve` refuses to start with any of them set
+unless `--insecure-dev` is given, and `make_app` never reads them. Never set them on a real relay.
+
+### Acceptance PA1: project memory, two hosts, one copy killed twice (storage P6)
+`scripts/acceptance_projects.py` checks storage P0 §8 with real `serve` copies and real Synthetics homes:
+
+    RELAY_TEST_PG_BIN=/path/to/postgres/bin SYNTHETIC_SRC=/path/to/synthetic-checkout \
+        python3 scripts/acceptance_projects.py [--appends 200] [--company-appends 5] [--report FILE] [--logdir DIR]
+
+`SYNTHETIC_SRC` must be a clean git checkout of noteling/synthetic at the `PROJECTS_PIN` commit; the report records
+its commit and tree, where the engine was imported from, and the relay HEAD (run from a relay checkout to record
+it). Everything runs in one new scratch directory: a private cluster, 2 copies, and two host roots A and B with two
+real homes each (company.json and a token file per home). It removes every `SYNTHETICS_*` variable first and
+refuses to start if a root or home would be outside the scratch directory or inside any `.synthetics` directory, so
+no live home is touched. The owner sets up with this CLI (project `pa1`, a write grant each, the company log with
+the four people) and appends people to the company log during the run. Four employee processes, two per host,
+each in a real session run with its run lease, make `--appends` operations through the engine's tool path (posts,
+lessons, team asks; the next employee claims and answers each ask), through random copies; a call with no answer
+goes again with the same key through the other copy. The claim is sent exactly as the engine's `asks.claim` sends it,
+with no key: a retried claim is a second claim row (it renews the claim), so claims are judged by each ask's final
+state (claimed and answered once by its member) and the report counts asks with more than one claim row (`--pace`, default 0.25 s: the mean pause between one
+employee's operations). Twice, once the log is a third (then two thirds) of the way, copy 2 is restarted with the
+hook armed, gets every keyed call until it fires (claims go to copy 1 meanwhile), is SIGKILLed right after that project append commits, and restarts
+plain. Then: one drain per home, a post from host A mentioning an employee on host B, every run
+ended, and one host-B token revoked. It prints a JSON report and `PA1 PASS` or `PA1 FAIL` (exit 0 only on pass);
+the report lists each check, the appends per copy, host, employee and kind, and each kill's in-flight key with
+both its answers. `tests/test_p6_acceptance.py` runs it at 4 x 20 when `RELAY_TEST_PG_BIN` and `SYNTHETIC_SRC`
+are set; use `--keep` to keep the scratch homes for a look.
