@@ -525,6 +525,33 @@ def cmd_company_append_root(args, out, stdin):
     _append(args, out, [{"kind": "delegation", "body": body}])
 
 
+# ---- a host's own company log, carried here (storage P4d, engine `roster company push`) --------------------------
+# Step 2 of three: the host's owner wrote the bundle with `synthetics roster company push --out FILE`; this loads it
+# into the tenant's empty company log on the owner login, in one transaction with one `import` audit row (the bundle
+# sha256, the pushing host, the roots whose verified_on is that host's assertion). --resume continues after the
+# server's head when every entry already here equals the bundle's. Then the host runs `roster company push --confirm`.
+def cmd_company_import(args, out, stdin):
+    by = _by(args)
+    service, cs = _owner_company(args)
+    try:
+        if not hasattr(service, "import_bundle"):
+            raise SystemExit("%s: the engine at PROJECTS_PIN has no company import (storage P4d)" % args.cmd_name)
+        res = service.import_bundle(cs, args.file, by=by, resume=args.resume)
+    except service.ProjectError as exc:
+        raise SystemExit("%s: %s" % (args.cmd_name, exc))
+    except OSError as exc:
+        raise SystemExit("%s: %s is not readable (%s)" % (args.cmd_name, args.file, type(exc).__name__))
+    except service.pg.psycopg.Error as exc:  # the database refusing a login that is not the owner's
+        raise SystemExit("%s: refused by the database (%s: %s); nothing was imported" % (
+            args.cmd_name, type(exc).__name__, str(exc).splitlines()[0] if str(exc) else ""))
+    finally:
+        cs.close()
+    print("company\timported %d\thead %d\tresumed from %d\tgrants %d\tkeys %d\tfold %s\tbundle %s"
+          % (res["imported"], res["head"], res["resumed_from"], res["grants"], res["keys"], res["fold_sha256"][:12],
+             res["bundle_sha256"]), file=out)
+    print("next, on the host: synthetics roster company push --confirm FILE", file=out)
+
+
 # ---- the owner's vouch (storage P4c, engine PR #250) -------------------------------------------------------------
 # `company vouch TENANT P X` lets employee X's authenticated captures claiming role human, sent through X's token's
 # ingest route in project P, count as human sources (they can ground intents). It is a company-log entry `vouch`
@@ -675,6 +702,11 @@ def parser():
     t = company.add_parser("append-root", help="FILE: a root from `synthetics authority delegate ... --export`")
     t.add_argument("tenant"); t.add_argument("file"); t.add_argument("--by", required=True); t.add_argument("--key")
     t.set_defaults(func=cmd_company_append_root, cmd_name="company append-root")
+    t = company.add_parser("import", help="FILE: a bundle from `synthetics roster company push --out` (storage "
+                                          "P4d); into an empty company log, or --resume over an equal prefix")
+    t.add_argument("tenant"); t.add_argument("file"); t.add_argument("--by", required=True)
+    t.add_argument("--resume", action="store_true")
+    t.set_defaults(func=cmd_company_import, cmd_name="company import")
     t = company.add_parser("show"); t.add_argument("tenant")
     t.set_defaults(func=cmd_company_show, cmd_name="company show")
     t = company.add_parser("vouch", help="employee X's authenticated human captures in project P count as human "
