@@ -94,6 +94,23 @@ class HarnessRulesTest(unittest.TestCase):
         self.assertNotIn("RELAY_TEST_PAUSE_AFTER_PROJECT_APPEND", child)
         self.assertEqual(child["PYTHONPATH"].split(os.pathsep), [pa1.ROOT, "/src"])
 
+    def test_an_engine_that_is_no_git_checkout_stops_before_anything(self):
+        """OSP (Codex 12-11, event-ccdb9b11): an archive export as SYNTHETIC_SRC stops with a clear message, not a
+        provenance check that fails later on engine_commit None. A directory inside some other checkout (as an
+        archive unpacked under a workspace repository) is no checkout of the engine either."""
+        archive = os.path.join(self.tmp, "archive")
+        os.makedirs(os.path.join(archive, "synthetics"))
+        outer = os.path.join(self.tmp, "outer")
+        os.makedirs(os.path.join(outer, "inner", "synthetics"))
+        self.assertIsNotNone(pa1._git(outer, "init", "-q"))
+        for src in (archive, os.path.join(outer, "inner")):
+            with mock.patch.object(pa1, "use_engine", side_effect=AssertionError("engine used")) as use:
+                with self.assertRaises(SystemExit) as cm:
+                    pa1.main(["--synthetic-src", src])
+            self.assertIn("is not a git checkout", str(cm.exception))
+            self.assertIn(src, str(cm.exception))
+            use.assert_not_called()
+
     def test_the_hook_is_one_of_the_fault_variables(self):
         self.assertEqual(dict(app_mod.FAULT_ENV)["project_append"], "RELAY_TEST_PAUSE_AFTER_PROJECT_APPEND")
 
