@@ -896,6 +896,11 @@ def main(argv=None):
     if not args.synthetic_src:
         raise SystemExit("acceptance_projects: needs --synthetic-src or SYNTHETIC_SRC")
     src = os.path.abspath(args.synthetic_src)
+    top = _git(src, "rev-parse", "--show-toplevel")
+    if not top or os.path.realpath(top) != os.path.realpath(src):  # an archive export has no .git (c4 would fail)
+        raise SystemExit("acceptance_projects: SYNTHETIC_SRC %s is not a git checkout of noteling/synthetic (an "
+                         "archive export has no .git): give a clean clone at the PROJECTS_PIN commit, which the "
+                         "provenance check (c4) needs" % src)
     use_engine(src)
     from tests import pgcluster
     reason = pgcluster.skip_reason()
