@@ -38,3 +38,5 @@ changed Control.delete_tenant
 # Relay only, no telemetry original (checked absent there with TELEMETRY_SRC):
 #   Control.tokens (the operator CLI's token listing, with host).
 added Control.tokens
+#   Control.revoke_token_id (corp deploy CD4b: revoke by token id, for what a failed issue-batch rollback left live).
+added Control.revoke_token_id

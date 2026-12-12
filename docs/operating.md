@@ -128,6 +128,9 @@ Postgres, `--pg-conninfo-file FILE` with the owner file.
 | `token issue ID relay EMPLOYEE --host LABEL` | token for one employee on one computer; printed once, only its sha256 is stored |
 | `token list ID` | token ids, employee, host, times; never the token |
 | `token revoke` | reads the token from stdin (never on the command line) |
+| `token revoke-id ID LISTED_ID` | revoke by the id `token list` shows, for a token whose text is gone (what a failed `issue-batch` lists); the token text itself is refused |
+| `token issue-batch ID --employees FILE --out-dir D` | one token per row of FILE into the new folder D; all or none (see **A batch of people**) |
+| `grant-batch ID --employees FILE --company MODE [--project NAME:MODE ...]` | Postgres: the company log and projects for every row of FILE; stops at the first error, a rerun completes it |
 | `route add ID FROM TO [--both]` | allow FROM to send to TO (employee IDs). No route, no delivery |
 | `route remove ID FROM TO` | one direction |
 | `route list ID` | the tenant's routes |
@@ -143,6 +146,25 @@ Postgres, `--pg-conninfo-file FILE` with the owner file.
   whose history you control, or paste it into the command's stdin. No command takes a token as an argument, so
   a token never shows in a process list.
 - One token per (employee, host). Revoking one host's token leaves the employee's other hosts working.
+
+### A batch of people (corp deploy CD4b)
+Two commands per batch for IT, then one command per person.
+- FILE is a CSV with the header `person,employee-id` and one row per employee; a person with several employees has
+  several rows. `person` is a folder name and the label of that person's tokens (letters, digits and `. _ -`, at
+  most 64, starting with a letter or digit). Any bad row (another header, an id that is not `employee-<32 hex>`, an
+  id given twice, two persons that differ only in case) refuses the whole file, listing every bad row, before
+  anything is issued or granted.
+- `token issue-batch ID --employees FILE --out-dir D`: D must be new. It writes `D/<person>/<employee-id>.token`
+  (mode 0600, one line) in 0700 folders and prints one line per employee (person, id, file), never a token. If
+  anything fails part way, it revokes every token it issued and removes D. If a revoke itself fails, it exits
+  non-zero and prints each token still live by its id with the `token revoke-id` command to run.
+- Hand each `D/<person>` folder to that person privately and delete your copy. On their laptop they run
+  `synthetics --home H company join --server URL --tenant ID --token-dir <their folder> --all-homes --confirm`.
+- `grant-batch ID --employees FILE --company read|write [--project NAME:read|write ...]` (Postgres): checks that the
+  company log and every project exist before any grant, then grants each one to every employee in FILE. A grant
+  that is already there is `unchanged`; another mode is replaced and shown as `changed from X`. Rows that need
+  other modes go in another file and a second run. It stops at the first error, says which rows are done, and the
+  same command run again completes the batch.
 
 ## Scheduled jobs
 - **Expiry needs no job.** Every request expires its own tenant's undelivered mail older than 7 days, once; any

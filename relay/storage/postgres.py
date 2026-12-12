@@ -385,6 +385,11 @@ class PostgresStorage(Storage):
         self.conn.execute("UPDATE tokens SET revoked_at = %s WHERE sha256 = %s AND revoked_at IS NULL",
                           (tenancy._now(), token_sha(token)))
 
+    def revoke_token_id(self, tenant_id, token_id):
+        cur = self.conn.execute("UPDATE tokens SET revoked_at = %s WHERE tenant_id = %s AND id = %s AND revoked_at "
+                                "IS NULL", (tenancy._now(), tenant_id, token_id))
+        return cur.rowcount == 1
+
     def tokens(self, tenant_id):
         return [{"id": r[0], "label": r[1], "host": r[2], "created_at": _ts(r[3]), "revoked_at": _ts(r[4]),
                  "last_used_at": _ts(r[5])} for r in self.conn.execute(

@@ -74,6 +74,10 @@ class Storage(object):
     def revoke_token(self, token):
         raise NotImplementedError
 
+    def revoke_token_id(self, tenant_id, token_id):
+        """Revoke by token id (CD4b: a batch rollback's leftovers); True when a live token was revoked."""
+        raise NotImplementedError
+
     def tokens(self, tenant_id):
         raise NotImplementedError
 
