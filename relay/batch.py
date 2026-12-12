@@ -1,7 +1,7 @@
-"""Corp deploy CD4b part A: IT's two commands per batch of people (Codex GO 12-12, rulings b1-b3).
+"""Corp deploy CD4b part A: IT's two commands per batch of people (Codex GO 12-12, rulings b1-b3); CD5c (ruling B).
 
     relay token issue-batch T --employees FILE --out-dir D
-    relay grant-batch T --employees FILE --company MODE [--project NAME:MODE ...]
+    relay grant-batch T --employees FILE [--company MODE] [--project NAME:MODE ...]   # at least one of the two
 
 FILE is a CSV with the header ``person,employee-id``: one row per employee, a person may have several rows. A bad
 row (a wrong header, an employee-id that is not employee-<32 hex>, a person that is not a safe folder name, the same
@@ -13,9 +13,12 @@ join --token-dir D/<person>` reads. The token's host label is the person (b1). I
 fails part way, every token this run issued is revoked and D is removed. A revoke that fails is listed by token id
 (never the token) with the exact `token revoke-id` command, and the command exits non-zero.
 
-grant-batch grants the company log and each named project to every employee in FILE (b2: one mode per target; rows
-that need other modes go in another file and a second run). It checks the company log and every project exist before
-any grant. Grants are idempotent (`unchanged`, or `changed from X`), so it stops at the first error, lists the rows
+grant-batch grants the company log (with --company) and each named project to every employee in FILE (b2: one mode
+per target; rows that need other modes go in another file and a second run). Without --company the company log is not
+opened or touched; with neither option it is a usage error and nothing is written (CD5c c1). It checks every named log
+exists before any grant. It never lowers a grant (CD5c c2): a write it finds stays write and is shown as `kept write
+(asked read)`; read is raised to write (`changed from read`). Lowering is the per-grant path (`company grant`, `project
+grant`, or `revoke`). Grants are idempotent (`unchanged`, `kept`), so it stops at the first error, lists the rows
 already done, and a rerun of the same command completes it (b3).
 """
 from __future__ import annotations
@@ -31,6 +34,7 @@ HEADER = ["person", "employee-id"]
 PERSON_RE = HOST_RE   # the person is the token's host label (b1) and a folder name: starts with a letter or digit
 TOKEN_SUFFIX = ".token"
 MODES = ("read", "write")
+RANK = {"read": 1, "write": 2}   # a batch never moves a grant down this order (CD5c c2)
 
 # Tests only: called as hook(stage, index) at "write" (before row index's token file is written) and "revoke"
 # (before the rollback revokes the index-th issued token). A hook raises to inject a fault.
@@ -199,10 +203,11 @@ def _remove(d):
 
 # ---- grant-batch ----------------------------------------------------------------------------------------------
 def parse_targets(company_mode, projects, project_name_re):
-    """[(name, mode)] with the company log first; BatchError on a bad or repeated project."""
-    if company_mode not in MODES:
+    """[(name, mode)], the company log first when --company is given; BatchError on a bad or repeated project. The CLI
+    refuses neither option before this (CD5c c1)."""
+    if company_mode is not None and company_mode not in MODES:
         raise BatchError("--company is read or write")
-    targets, seen = [("company", company_mode)], set()
+    targets, seen = ([("company", company_mode)] if company_mode is not None else []), set()
     for spec in projects or ():
         name, sep, mode = spec.rpartition(":")
         if not sep or mode not in MODES:
@@ -217,26 +222,39 @@ def parse_targets(company_mode, projects, project_name_re):
     return targets
 
 
-def grant_batch(stores, targets, rows, out):
-    """``stores`` {name: opened log}, every target already checked to exist. Stops at the first error."""
+def grant_batch(stores, targets, rows, out, lower_hint=None):
+    """``stores`` {name: opened log}, every target already checked to exist. Stops at the first error. Never lowers a
+    grant (CD5c c2). ``lower_hint`` is the command prefix IT pastes to lower one grant on purpose."""
     current = {name: {g["employee"]: g["mode"] for g in stores[name].grants()} for name, _m in targets}
     done = []
+    counts = {"added": 0, "raised": 0, "kept": 0, "unchanged": 0}
     for n, person, emp in rows:
         for name, mode in targets:
             had = current[name].get(emp)
             try:
                 if had == mode:
-                    status = "unchanged"
+                    status, count = "unchanged", "unchanged"
+                elif had is not None and RANK.get(had, 0) > RANK[mode]:
+                    status, count = "kept %s (asked %s)" % (had, mode), "kept"
                 else:
                     _fault("grant", len(done))
                     stores[name].grant(emp, mode, by="relay-owner")
-                    status = "granted" if had is None else "changed from %s" % had
+                    if had is None:
+                        status, count = "granted", "added"
+                    else:
+                        status, count = "changed from %s" % had, "raised"
             except Exception as exc:
                 rows_done = ", ".join("line %d %s" % (dn, de) for dn, _dp, de in done) or "none"
                 raise BatchError("stopped at line %d (%s, %s) on %s: %s\nrows done: %s\nfix that (%s), then rerun "
                                  "the same command; rows already done show as unchanged"
                                  % (n, person, emp, name, exc, rows_done, exc))
-            current[name][emp] = mode
+            if count != "kept":
+                current[name][emp] = mode
+            counts[count] += 1
             print("%s\t%s\t%s\t%s\t%s" % (person, emp, name, mode, status), file=out)
         done.append((n, person, emp))
     print("granted %d employees on %s" % (len(done), ", ".join("%s=%s" % t for t in targets)), file=out)
+    print("added %(added)d, raised %(raised)d, kept %(kept)d, unchanged %(unchanged)d" % counts, file=out)
+    if counts["kept"]:
+        print("kept grants are higher than asked and were left as they are; to lower one on purpose: %s"
+              % (lower_hint or "company grant T EMPLOYEE read, or project grant T P EMPLOYEE read"), file=out)
