@@ -33,7 +33,10 @@
 # CD4 (engine PR #261, merge 12a6c047; same tree as its head f07766c4): `synthetics company join` checks a laptop's
 # engine against /v1/health's pin_files with companyjoin.pinned_differences, which the relay's own pin check now calls
 # too (CD4b, one hash of pinned files): companyjoin.py joins the list. projectstore/postgres.py gains schema_state.
-commit 12a6c047a37d1b639c7e0cb8bb280bd61f6fcb65
+# 0.2.0 (engine PR #265, merge 302a29ad, tag v0.2.0; same tree as its head 6968e995): the corp-deployable release.
+# Between 12a6c047 and 302a29ad only __init__.py (0.2.0), cli.py, mcp.py and upgradecheck.py change (CD5, CD5d, E4,
+# h6); every pinned file hashes the same, so the file list and hashes are unchanged.
+commit 302a29ade6fdeaac06dd42b30ff1d0ecccfd0d85
 file synthetics/authority.py 159550515ea62909d6283c9320a32c48f5cdce6f818d90b321a8aa227ee213e0
 file synthetics/companyjoin.py e7690b10c7c18e758dc85c51f14644529851ce4ee740fcef4f67a727c7efe37c
 file synthetics/companypush.py 10a7ccc0912f48a0aa57b2499ac89ed4bc812c71c2965d5c531cca226532070d
