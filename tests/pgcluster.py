@@ -36,6 +36,7 @@ DEFAULT_PREFIX = "rpg"
 OWNER_FILE = "owner.json"
 _PREFIX_RE = re.compile(r"^[a-z]{1,6}$")
 _cluster = None
+_bare = None
 _warned = []
 _numbers = itertools.count(1)
 
@@ -86,7 +87,7 @@ def require():
 
 
 class Cluster(object):
-    def __init__(self, bindir):
+    def __init__(self, bindir, roles=True):
         self.bindir = bindir
         self.root = tempfile.mkdtemp(prefix=prefix(), dir=TMP)
         os.chmod(self.root, 0o700)
@@ -101,6 +102,8 @@ class Cluster(object):
                 "-c fsync=off -c synchronous_commit=off -c full_page_writes=off -c max_connections=200" % self.root)
         self._run("pg_ctl", "-D", self.data, "-l", self.log, "-w", "-o", opts, "start")
         self.started = True
+        if not roles:  # a bare cluster (corp deploy CD3, `relay init`): nothing of the relay's in it yet
+            return
         with self.connect("postgres") as conn:
             for role in (pg_backend.OWNER_ROLE, pg_backend.APP_ROLE):
                 conn.execute("CREATE ROLE %s LOGIN" % role)
@@ -187,3 +190,13 @@ class PgDatabase(unittest.TestCase):
         conn = self.cluster.connect(self.db)
         self.addCleanup(conn.close)
         return conn
+
+
+def require_bare():
+    """Like require(), but a second cluster of this process without relay_owner and relay_app (corp deploy CD3: the
+    test makes them with `relay init` and drops them again)."""
+    global _bare
+    require()
+    if _bare is None:
+        _bare = Cluster(os.environ["RELAY_TEST_PG_BIN"], roles=False)
+    return _bare
