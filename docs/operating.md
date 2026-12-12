@@ -137,7 +137,7 @@ Postgres, `--pg-conninfo-file FILE` with the owner file.
 | `token revoke` | reads the token from stdin (never on the command line) |
 | `token revoke-id ID LISTED_ID` | revoke by the id `token list` shows, for a token whose text is gone (what a failed `issue-batch` lists); the token text itself is refused |
 | `token issue-batch ID --employees FILE --out-dir D` | one token per row of FILE into the new folder D; all or none (see **A batch of people**) |
-| `grant-batch ID --employees FILE --company MODE [--project NAME:MODE ...]` | Postgres: the company log and projects for every row of FILE; stops at the first error, a rerun completes it |
+| `grant-batch ID --employees FILE [--company MODE] [--project NAME:MODE ...]` | Postgres: the company log and/or projects for every row of FILE (at least one of the two); never lowers a grant; stops at the first error, a rerun completes it |
 | `route add ID FROM TO [--both]` | allow FROM to send to TO (employee IDs). No route, no delivery |
 | `route remove ID FROM TO` | one direction |
 | `route list ID` | the tenant's routes |
@@ -167,11 +167,15 @@ Two commands per batch for IT, then one command per person.
   non-zero and prints each token still live by its id with the `token revoke-id` command to run.
 - Hand each `D/<person>` folder to that person privately and delete your copy. On their laptop they run
   `synthetics --home H company join --server URL --tenant ID --token-dir <their folder> --all-homes --confirm`.
-- `grant-batch ID --employees FILE --company read|write [--project NAME:read|write ...]` (Postgres): checks that the
-  company log and every project exist before any grant, then grants each one to every employee in FILE. A grant
-  that is already there is `unchanged`; another mode is replaced and shown as `changed from X`. Rows that need
-  other modes go in another file and a second run. It stops at the first error, says which rows are done, and the
-  same command run again completes the batch.
+- `grant-batch ID --employees FILE [--company read|write] [--project NAME:read|write ...]` (Postgres): give
+  `--company`, `--project` or both; with neither it refuses with `usage_error` and writes nothing. Without
+  `--company` the company log is not touched. It checks that every named log exists before any grant, then grants
+  each one to every employee in FILE. A grant that is already there is `unchanged`; read is raised to write and shown
+  as `changed from read`. It never lowers a grant: a write it finds stays write and is shown as `kept write (asked
+  read)`. The last lines count `added`, `raised`, `kept` and `unchanged`. **To lower or remove a grant**, use the
+  per-grant path on purpose: `company grant ID EMPLOYEE read`, `project grant ID P EMPLOYEE read`, or `company
+  revoke` / `project revoke`. Rows that need other modes go in another file and a second run. It stops at the first
+  error, says which rows are done, and the same command run again completes the batch.
 
 ## Scheduled jobs
 - **Expiry needs no job.** Every request expires its own tenant's undelivered mail older than 7 days, once; any

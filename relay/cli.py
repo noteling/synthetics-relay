@@ -183,6 +183,9 @@ def cmd_token_issue_batch(args, out, stdin):
 
 def cmd_grant_batch(args, out, stdin):
     from . import batch
+    if args.company is None and not args.project:   # CD5c c1: before any file or database is read
+        raise SystemExit("%s: usage_error: give --company MODE, --project NAME:MODE, or both; nothing was granted"
+                         % args.cmd_name)
     try:
         rows = batch.read_employees(args.employees)
     except batch.BatchError as exc:
@@ -212,7 +215,9 @@ def cmd_grant_batch(args, out, stdin):
             except service.pg.SchemaError as exc:
                 raise SystemExit("%s: %s; nothing was granted" % (args.cmd_name, exc))
         try:
-            batch.grant_batch(stores, targets, rows, out)
+            where = "python -m relay %s " % batch.where_argv(args)
+            batch.grant_batch(stores, targets, rows, out, lower_hint="%scompany grant %s EMPLOYEE read, or %sproject "
+                              "grant %s P EMPLOYEE read (revoke removes one)" % (where, args.tenant, where, args.tenant))
         except batch.BatchError as exc:
             raise SystemExit("%s: %s" % (args.cmd_name, exc))
     finally:
@@ -852,10 +857,11 @@ def parser():
     t.add_argument("tenant"); t.add_argument("--employees", required=True, metavar="FILE")
     t.add_argument("--out-dir", dest="out_dir", required=True, metavar="D")
     t.set_defaults(func=cmd_token_issue_batch, cmd_name="token issue-batch")
-    t = sub.add_parser("grant-batch", help="grant the company log and projects to every employee in FILE; stops at "
-                       "the first error, rerun completes it")
+    t = sub.add_parser("grant-batch", help="grant the company log and/or projects to every employee in FILE; never "
+                       "lowers a grant; stops at the first error, rerun completes it")
     t.add_argument("tenant"); t.add_argument("--employees", required=True, metavar="FILE")
-    t.add_argument("--company", required=True, choices=["read", "write"], help="mode on the company log")
+    t.add_argument("--company", choices=["read", "write"], help="mode on the company log (omit to leave it untouched; "
+                   "give --company, --project or both)")
     t.add_argument("--project", action="append", default=[], metavar="NAME:MODE", help="repeat for each project")
     t.set_defaults(func=cmd_grant_batch, cmd_name="grant-batch")
 
