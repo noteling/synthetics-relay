@@ -37,13 +37,16 @@ to run the source-parity half, and `SYNTHETIC_SRC=<noteling/synthetic checkout w
 to run the client end-to-end tests against scratch homes; at the commit in relay/PROJECTS_PIN it also runs the
 project memory routes, docs/operating.md "Project memory").
 
-### Routes (all need a `relay` bearer token; tenant and employee come only from the token)
+### Routes (all but `GET /v1/health` need a `relay` bearer token; tenant and employee come only from the token)
 | route | does |
 |---|---|
 | `POST /v1/send` | NDJSON, at most 50 envelopes and 512 KiB. Per line `accepted`, `duplicate` or `rejected` with `error` and `retry` |
 | `GET /v1/inbox?limit=50[&page=<cursor>]` | unacked envelopes to the token's employee, oldest first, each leased to this relay copy for 60 s: a leased one is listed again only once its lease has run out. Fetching is never an ack; `page` only continues one listing |
 | `POST /v1/ack` | per line `{id, result: accepted\|duplicate\|rejected, event_id?, error?, late_reply?, plain?}`; only the recipient can ack. `event_id` is required on an accepted ack, except for a hop or a claim, which have none, and a `team` step, which has one only with `plain: true` (a late answer fed as a plain message). `plain: true` says the asker's home fed a reply as a plain message, so `status` reports it uncorrelated. The body is kept under the tenant's retention (operating.md) |
 | `GET /v1/status?ids=a,b` | for ids the token's employee sent: `stored\|fetched\|acked\|rejected\|expired\|unknown`, the envelope's `recipient`, the recipient `event_id` once acked, `correlated` for answers |
+
+`GET /v1/health` is the one route without a token, for a load balancer or a monitor: 200 `{"ok": true, ...}` or
+503 `{"ok": false, "error": <reason code>}`. It names no tenant data (docs/operating.md "Health check").
 
 Envelope (closed schema): `{v: 1, id: message-<32hex>, from, to, kind: message|question|hop|team|claim, sent_at,
 body, thread?, in_reply_to?, question_id? (questions only), answers?, recipient_work_id?, project?, level?, hop? (hop
