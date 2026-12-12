@@ -1,0 +1,24 @@
+# synthetics-relay on Postgres (corp deploy CD1): several copies on one database, project memory on, no volume.
+# Build (docs/operating.md, "Deploy with Postgres", "Running the copies", Container); engine/ comes from the engine at relay/PROJECTS_PIN:
+#   python3 scripts/deploy-check.py archive <noteling/synthetic checkout> engine
+#   docker build -f Dockerfile.postgres -t synthetics-relay-pg .
+# The image holds no connection string, password or token. Each copy gets the app login's file (uid 10001, mode 0600)
+# at /run/secrets/app.conninfo; owner commands run the same image with the owner file instead of it.
+FROM python:3.12-slim
+
+ENV PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1 PYTHONPATH=/opt/synthetic
+WORKDIR /app
+COPY requirements.txt requirements-postgres.txt /app/
+RUN pip install --no-cache-dir --require-hashes --only-binary=:all: -r /app/requirements.txt -r /app/requirements-postgres.txt
+COPY relay /app/relay
+COPY scripts/deploy-check.py /app/scripts/deploy-check.py
+COPY engine/synthetics /opt/synthetic/synthetics
+COPY engine/LICENSE engine/NOTICE /opt/synthetic/
+RUN python /app/scripts/deploy-check.py engine /opt/synthetic
+
+RUN useradd --system --uid 10001 --home-dir /nonexistent --shell /usr/sbin/nologin relay
+USER 10001
+EXPOSE 8080
+
+ENTRYPOINT ["python", "-m", "relay"]
+CMD ["--pg-conninfo-file", "/run/secrets/app.conninfo", "serve", "--host", "0.0.0.0", "--port", "8080"]

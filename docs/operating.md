@@ -76,6 +76,33 @@ Then continue with steps 5-7. To do it by hand instead:
    copy checks its clock against the database's at start and every minute (see **Rate limit and clock**).
 7. **Daily owner job** (see **Scheduled jobs**).
 
+**Running the copies (corp deploy CD1).** Both ways below install the driver and the engine at the pin and run each
+copy with the app file only. First write the engine at the pin from a checkout of noteling/synthetic that has the
+PROJECTS_PIN commit (it checks every pinned file and stops on a difference):
+
+    python3 scripts/deploy-check.py archive /path/to/synthetic engine
+
+- **systemd, no containers** (`deploy/synthetics-relay@.service`; this is the way our release proof runs end to end).
+  Put this repository at `/opt/synthetics-relay/app`, the `engine` directory at `/opt/synthetics-relay/engine`, and
+  make the venv: `python3 -m venv /opt/synthetics-relay/venv`, then `/opt/synthetics-relay/venv/bin/pip install
+  --require-hashes -r app/requirements.txt -r app/requirements-postgres.txt`. Create the system user
+  `synthetics-relay`; put the app file at `/etc/synthetics-relay/app.conninfo` (owner `synthetics-relay`, mode 0600)
+  and `RELAY_PUBLIC_URL=https://...` in `/etc/synthetics-relay/relay.env`. Copy the unit to `/etc/systemd/system/`
+  and start one copy per port: `systemctl enable --now synthetics-relay@8080 synthetics-relay@8081`. Each copy
+  listens on 127.0.0.1; your TLS proxy forwards to the ports. Before every start the unit re-checks the engine
+  against the pin and does not start on a difference.
+- **Container** (`Dockerfile.postgres`). With `engine/` in the build context:
+  `docker build -f Dockerfile.postgres -t synthetics-relay-pg .` The image holds no connection string; mount the app
+  file at `/run/secrets/app.conninfo` as a file owned by uid 10001 with mode 0600 (a mode-0444 secret mount is
+  refused), set `RELAY_PUBLIC_URL`, and publish port 8080. Owner commands run the same image with the owner file
+  in its place (same owner and mode), e.g. `docker run --rm -v /secure/owner.conninfo:/run/secrets/owner.conninfo:ro synthetics-relay-pg
+  --pg-conninfo-file /run/secrets/owner.conninfo migrate`. The image is checked by text in our tests; we have not
+  built or run it on our side.
+
+Then check each copy, and the address clients use: `python3 scripts/deploy-check.py health https://relay.example.com`
+passes only when `/v1/health` answers 200 with this checkout's pin and project memory on (`--no-projects` for a
+messaging-only relay, `--cafile F` for a company CA).
+
 What each login may do:
 - `relay_owner` owns the tables. It alone runs migrations, creates month partitions, does the operator work
   (tenants, tokens, routes, retention, delete, migrate-legacy) and `sweep --purge`.
@@ -249,7 +276,7 @@ Once, after deploy steps 1-4:
 1. The administrator runs the engine's `BOOTSTRAP_SQL` (`synthetics/projectstore/postgres.py`): the schema
    `projects` owned by `relay_owner`, in the relay's database.
 2. Install the engine at the pinned commit beside the relay (`pip install <noteling/synthetic checkout at the
-   PROJECTS_PIN commit>`), then with the owner file: `python -m relay --pg-conninfo-file owner.conninfo project
+   PROJECTS_PIN commit>`, or `scripts/deploy-check.py archive` as in **Running the copies**), then with the owner file: `python -m relay --pg-conninfo-file owner.conninfo project
    migrate`. Upgrading the engine means a new relay with a new pin: stop the copies, `project migrate`, start them.
 3. Per project, with the owner file: `project add TENANT NAME`, then `project grant TENANT NAME EMPLOYEE read|write`
    for each employee (`project revoke`, `project list TENANT`). A project made by `project add` is closed: no token
