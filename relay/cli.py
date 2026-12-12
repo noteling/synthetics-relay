@@ -203,6 +203,19 @@ def cmd_migrate(args, out, stdin):
     print("schema version %d" % version, file=out)
 
 
+def cmd_init(args, out, stdin):
+    """Corp deploy CD3: a new Postgres relay in one command. --pg-conninfo-file is the superuser's file here; it is
+    only read (relay/bootstrap.py)."""
+    from . import bootstrap
+    if not getattr(args, "pg_conninfo_file", None):
+        raise SystemExit("%s: needs Postgres: --pg-conninfo-file with the superuser's connection string" % args.cmd_name)
+    try:
+        conninfo = read_conninfo(args.pg_conninfo_file)
+        bootstrap.run(conninfo, args.owner_out, args.app_out, out)
+    except (ValueError, bootstrap.InitError) as exc:
+        raise SystemExit("%s: %s" % (args.cmd_name, exc))
+
+
 def cmd_migrate_legacy(args, out, stdin):
     """P0 r1 §8 (S6): copy the pre-r1 layout in --from (control.sqlite3, tenants/<id>.sqlite3) into this relay's
     database (--data or --pg-conninfo-file, at the current schema: run `migrate` first on Postgres). Per tenant, one
@@ -842,6 +855,11 @@ def parser():
     t.set_defaults(func=cmd_sweep, cmd_name="sweep")
     t = sub.add_parser("migrate", help="create or upgrade the database schema (versioned migrations)")
     t.set_defaults(func=cmd_migrate, cmd_name="migrate")
+    t = sub.add_parser("init", help="Postgres: a new relay in one command, with --pg-conninfo-file the superuser's "
+                       "file (read only, never stored): roles, database, both schemas, migrations, two new 0600 files")
+    t.add_argument("--owner-conninfo-out", dest="owner_out", required=True, help="new file: the relay_owner login")
+    t.add_argument("--app-conninfo-out", dest="app_out", required=True, help="new file: the relay_app login")
+    t.set_defaults(func=cmd_init, cmd_name="init")
     t = sub.add_parser("migrate-legacy", help="copy a pre-r1 data directory (control.sqlite3, tenants/) into this "
                        "relay's database; the legacy files are only read")
     t.add_argument("--from", dest="source", required=True, help="the legacy data directory")
