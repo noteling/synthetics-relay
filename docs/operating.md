@@ -42,6 +42,11 @@ pin (Project memory, step 2), the administrator puts a superuser connection stri
 
     python -m relay --pg-conninfo-file su.conninfo init --owner-conninfo-out owner.conninfo --app-conninfo-out app.conninfo
 
+`init` writes `connect_timeout=10` into both files it writes, so a copy waits at most 10 s for the database
+(libpq's own default is to wait indefinitely). A `connect_timeout` in `su.conninfo` is kept instead; keep it below
+30, because a laptop's `synthetics company join` and `doctor` wait 30 s for the relay on the rule that the relay's
+database wait is shorter. By hand (below), put the same `connect_timeout=10` in both files.
+
 `init` does steps 1, 2 and 4 below and the project memory steps 1-2: it runs `BOOTSTRAP_SQL` as written, gives
 `relay_owner` and `relay_app` new random passwords (hashed on this side as SCRAM, so the server never receives them
 in clear), makes the schema `projects`, writes the two connection files (new files, mode 0600, with the superuser
@@ -82,7 +87,9 @@ PROJECTS_PIN commit (it checks every pinned file and stops on a difference):
 
     python3 scripts/deploy-check.py archive /path/to/synthetic engine
 
-- **systemd, no containers** (`deploy/synthetics-relay@.service`; this is the way our release proof runs end to end).
+- **systemd, no containers** (`deploy/synthetics-relay@.service`). What our tests prove: the unit's `ExecStartPre`
+  and `ExecStart` lines run for real (paths swapped for the test's) against a cluster `init` set up and must serve
+  `/v1/health` 200; its hardening lines (user, confinement) are checked by text only.
   Put this repository at `/opt/synthetics-relay/app`, the `engine` directory at `/opt/synthetics-relay/engine`, and
   make the venv: `python3 -m venv /opt/synthetics-relay/venv`, then `/opt/synthetics-relay/venv/bin/pip install
   --require-hashes -r app/requirements.txt -r app/requirements-postgres.txt`. Create the system user
@@ -231,7 +238,9 @@ to upgrade) or when the list is missing (`pin_unverifiable`); the relay's own pi
 `projects: disabled` is not a failure (a SQLite relay, or no engine installed): the mail routes still serve, and
 `/v1/project...` answers 404 `projects_disabled`. A copy keeps its answer for 2 s, so probes cannot make it open
 database connections faster than that; GET only (any other method is 405). Like every route, put it behind the TLS
-proxy; if the monitor sits outside, let the proxy pass `/v1/health` without client auth.
+proxy; if the monitor sits outside, let the proxy pass `/v1/health` without client auth. Set the monitor's probe
+timeout above the database connect timeout (`connect_timeout=10`, see **Deploy with Postgres**): probes of one copy
+wait in turn while the database does not answer, so a shorter probe timeout reports a slow database as a dead relay.
 
 ## Moving from the pre-r1 layout (`migrate-legacy`, P0 r1 S6)
 Relays before P0 r1 (R1-R4) kept `control.sqlite3` (tenants, tokens) and one `tenants/<id>.sqlite3` per tenant. The
@@ -297,6 +306,15 @@ share one log per project. A SQLite relay never does: its `/v1/project` and `/v1
 engine's: the relay mounts `synthetics.projectservice` from the engine package at the commit in
 `relay/PROJECTS_PIN` and serves only when the installed engine's pinned files hash as listed there (otherwise
 `projects_disabled`, with the reason). The engine is stdlib plus psycopg, which a Postgres relay already has.
+
+**One engine install per relay venv.** The pin check imports the `synthetics` package Python finds and hashes the
+files under that package's own directory, so keep exactly one engine where the relay's Python looks (one venv per
+deploy: the relay's requirements and the engine at the pin, nothing else). Two installs (say one in the venv and
+one on `PYTHONPATH` or in the user site) can make the code that runs differ from the code that was checked. The
+checks that catch a mismatch: at each start the unit's `ExecStartPre` (`scripts/deploy-check.py engine`) stops on
+a difference; a running copy answers `/v1/project...` with `404 projects_disabled` naming the file and
+`/v1/health` shows `"projects": "disabled"`; a laptop's `synthetics company join` or `doctor` fails with
+`pin_mismatch`, naming the side to upgrade.
 
 Once, after deploy steps 1-4:
 1. The administrator runs the engine's `BOOTSTRAP_SQL` (`synthetics/projectstore/postgres.py`): the schema
