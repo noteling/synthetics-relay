@@ -755,7 +755,8 @@ def _vouch_write(args, out, item, action, detail):
         return cs.append([item], author="operator:" + by, operator=True, guard=audit)["ids"][0]
     except service.ProjectError as exc:
         raise SystemExit("%s: %s" % (args.cmd_name, exc))
-    except Exception as exc:  # the database refusing relay_app (migration 2: no operator:* entry)
+    except service.pg.psycopg.Error as exc:  # the database refusing relay_app (migration 2: no operator:* entry)
+        # Only the driver's errors are a refusal; anything else is a bug and propagates with its traceback.
         raise SystemExit("%s: refused by the database (%s: %s)" % (
             args.cmd_name, type(exc).__name__, str(exc).splitlines()[0] if str(exc) else ""))
     finally:
