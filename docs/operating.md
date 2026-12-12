@@ -36,6 +36,27 @@ Then schedule the daily job (see **Scheduled jobs**).
 `relay/storage/postgres.py` is the backend for several relay copies on one database. Everything below is done once,
 in this order.
 
+**In one command (corp deploy CD3).** With the driver installed (step 3) and, for project memory, the engine at the
+pin (Project memory, step 2), the administrator puts a superuser connection string in a new 0600 file and runs
+(a managed database's admin role with CREATEROLE and CREATEDB is accepted too, but only a true superuser is tested):
+
+    python -m relay --pg-conninfo-file su.conninfo init --owner-conninfo-out owner.conninfo --app-conninfo-out app.conninfo
+
+`init` does steps 1, 2 and 4 below and the project memory steps 1-2: it runs `BOOTSTRAP_SQL` as written, gives
+`relay_owner` and `relay_app` new random passwords (hashed on this side as SCRAM, so the server never receives them
+in clear), makes the schema `projects`, writes the two connection files (new files, mode 0600, with the superuser
+file's host, port and TLS settings, the new login and `dbname=relay`), then runs `migrate` and `project migrate` as
+`relay_owner`. Without the engine it says so and skips `project migrate`; run it later with the owner file.
+- The superuser file is only read. Its string is never written to another file, printed or put in an error; delete
+  the file once `init` is done if you made it for this.
+- `init` never overwrites a file: if either output file exists it stops before touching the database.
+- On a cluster that already has the roles and the database `relay` at this relay's schemas it changes nothing,
+  writes no file and says so. If only part is there (a role, the database without its schema, an older schema) it
+  stops, names what exists and changes nothing: finish by hand (below) or with `migrate` / `project migrate`.
+- If it fails after writing the two files, it says so: finish with `migrate` and `project migrate` and the owner
+  file. If it fails before, it removes the two files and says the cluster may be partly set up.
+Then continue with steps 5-7. To do it by hand instead:
+
 1. **Database.** A database of its own, never a company business database. The administrator runs `BOOTSTRAP_SQL`
    (in `relay/storage/postgres.py`) as a superuser: roles `relay_owner` and `relay_app`, the database `relay`,
    `CONNECT` for those two only, and the schema `relay` owned by `relay_owner`. Passwords are set by the
