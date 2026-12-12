@@ -125,8 +125,9 @@ class Pin(unittest.TestCase):
     def test_shipped_pin_parses(self):
         commit, files = projects.read_pin()
         self.assertRegex(commit, r"^[0-9a-f]{40}$")
-        self.assertEqual(sorted(files), ["synthetics/authority.py", "synthetics/companypush.py",
-                                         "synthetics/projectlog.py", "synthetics/projectpush.py",
+        self.assertEqual(sorted(files), ["synthetics/authority.py", "synthetics/companyjoin.py",
+                                         "synthetics/companypush.py", "synthetics/projectlog.py",
+                                         "synthetics/projectpush.py",
                                          "synthetics/projects.py",
                                          "synthetics/projectservice.py", "synthetics/projectstore/postgres.py",
                                          "synthetics/roster.py"])
@@ -148,9 +149,9 @@ class Pin(unittest.TestCase):
         good = hashlib.sha256(b"x = 1\n").hexdigest()
         self.assertIsNone(projects.check_engine(self.tmp, {"synthetics/a.py": good}))
         self.assertEqual(projects.check_engine(self.tmp, {"synthetics/a.py": "0" * 64}),
-                         "synthetics/a.py differs from PROJECTS_PIN")
+                         "synthetics/a.py is missing or differs from PROJECTS_PIN")
         self.assertEqual(projects.check_engine(self.tmp, {"synthetics/a.py": good, "synthetics/b.py": good}),
-                         "synthetics/b.py is missing")
+                         "synthetics/b.py is missing or differs from PROJECTS_PIN")
 
     def test_postgres_storage_without_the_engine_is_disabled(self):
         class Storage:
@@ -198,8 +199,8 @@ class PinParity(unittest.TestCase):
             conninfo = "host=/nonexistent dbname=x user=relay_app"
         mount = projects.Mount(Storage(), pin=pin)
         self.assertFalse(mount.ready())
-        self.assertEqual(mount.reason, "the installed engine does not match PROJECTS_PIN: %s differs from "
-                                       "PROJECTS_PIN" % name)
+        self.assertEqual(mount.reason, "the installed engine does not match PROJECTS_PIN: %s is missing or "
+                                       "differs from PROJECTS_PIN" % name)
         status, payload, _ = mount.serve(None, "GET", "/v1/project", {}, {}, MAX_BYTES)
         self.assertEqual((status, payload["error"]), (404, "projects_disabled"))
         self.assertTrue(projects.Mount(Storage()).ready())  # the shipped pin and SYNTHETIC_SRC agree
