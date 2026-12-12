@@ -7,7 +7,7 @@ The administrator gives a superuser connection string once, in an owner-only fil
 3. runs the relay's BOOTSTRAP_SQL as written, gives relay_owner and relay_app new random passwords (hashed on this
    side, so the server never sees them in clear), and makes the projects schema owned by relay_owner;
 4. writes the owner and app connection strings (the superuser's host and TLS settings, the new login and password,
-   dbname relay);
+   dbname relay, and connect_timeout=10 unless the superuser's string sets its own, which is kept);
 5. as relay_owner: `migrate`, then `project migrate` when the engine at PROJECTS_PIN is installed.
 
 The superuser connection string is only read: it is never written to a file, printed or put in an error message.
@@ -30,6 +30,12 @@ PROJECTS_BOOTSTRAP_SQL = ("CREATE SCHEMA projects AUTHORIZATION relay_owner",)
 CARRIED = ("host", "hostaddr", "port", "sslmode", "sslrootcert", "sslcrl", "sslcrldir", "sslsni", "connect_timeout",
            "target_session_attrs", "channel_binding", "gssencmode", "keepalives", "keepalives_idle",
            "keepalives_interval", "keepalives_count", "tcp_user_timeout")
+
+
+# Seconds a copy waits for the database when the superuser's string sets no connect_timeout (libpq's default is to
+# wait indefinitely). A laptop's company join is built on it (engine companyjoin.RELAY_DB_CONNECT_TIMEOUT_S; a test
+# checks they match at the pin).
+CONNECT_TIMEOUT_S = 10
 
 
 class InitError(Exception):
@@ -60,6 +66,7 @@ def _reserve(path):
 
 def _conninfo(base, user, password, dbname):
     params = {k: v for k, v in base.items() if k in CARRIED}
+    params.setdefault("connect_timeout", str(CONNECT_TIMEOUT_S))
     params.update(user=user, password=password, dbname=dbname)
     return rpg.psycopg.conninfo.make_conninfo("", **params)
 
