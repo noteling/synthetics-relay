@@ -4,9 +4,11 @@
 in 0700 folders, the token's host label being the person; a bad FILE is refused whole before anything is issued; it
 is all or none: a failure part way revokes every token it issued and removes D, and a revoke that fails is listed by
 token id with the exact `token revoke-id` command (exit non-zero, D still removed, never a token in the text).
-`grant-batch T --employees FILE --company MODE [--project NAME:MODE ...]` (Postgres, the engine at PROJECTS_PIN)
-checks the company log and every project before any grant, is idempotent (unchanged / changed from X), and stops at
-the first error naming the rows done; a rerun of the same command completes it.
+`grant-batch T --employees FILE [--company MODE] [--project NAME:MODE ...]` (Postgres, the engine at PROJECTS_PIN)
+checks the company log and every project before any grant, is idempotent (unchanged / changed from read / kept write),
+and stops at the first error naming the rows done; a rerun of the same command completes it. CD5c (Codex ruling B,
+12-12) changed one CD4b behaviour on purpose: a batch no longer lowers write to read (it was `changed from write`);
+test_grants_then_unchanged_then_changed now pins `kept write (asked read)`. More in tests/test_cd5c_grant_batch.py.
 """
 import io
 import os
@@ -320,6 +322,11 @@ class GrantBatch(RelayCase):
         self.assertEqual(changed.count("\tcompany\twrite\tchanged from read\n"), 4, changed)
         self.assertEqual(self.grants("company"), {e: "write" for _p, e in ROWS})
         self.assertEqual(self.grants("p1"), {e: "write" for _p, e in ROWS})   # untouched by a company-only run
+        # CD5c c3: on purpose, a batch asking read no longer lowers write (CD4b printed `changed from write`)
+        kept = self.cli("grant-batch", self.t, "--employees", self.csv, "--company", "read")
+        self.assertEqual(kept.count("\tcompany\tread\tkept write (asked read)\n"), 4, kept)
+        self.assertNotIn("changed from write", kept)
+        self.assertEqual(self.grants("company"), {e: "write" for _p, e in ROWS})
 
     def test_every_log_checked_before_any_grant(self):
         self.cli("project", "add", self.t, "p1")
