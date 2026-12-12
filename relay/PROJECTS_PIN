@@ -30,12 +30,16 @@
 # x1 (engine PR #260, merge 43c04c9e; same tree as its head 98889d69): `project push --confirm` refuses no_read_grant
 # when the host's token can't read P and names the owner's grant step with projectpush.grant_hint
 # (tests/test_x1_grant_hint.py parses it here). Only projectpush.py changes; the file list is unchanged.
-commit 43c04c9ecaad6a4d40e8f96b8dffdb4c3a129a55
+# CD4 (engine PR #261, merge 12a6c047; same tree as its head f07766c4): `synthetics company join` checks a laptop's
+# engine against /v1/health's pin_files with companyjoin.pinned_differences, which the relay's own pin check now calls
+# too (CD4b, one hash of pinned files): companyjoin.py joins the list. projectstore/postgres.py gains schema_state.
+commit 12a6c047a37d1b639c7e0cb8bb280bd61f6fcb65
 file synthetics/authority.py 159550515ea62909d6283c9320a32c48f5cdce6f818d90b321a8aa227ee213e0
+file synthetics/companyjoin.py e7690b10c7c18e758dc85c51f14644529851ce4ee740fcef4f67a727c7efe37c
 file synthetics/companypush.py 10a7ccc0912f48a0aa57b2499ac89ed4bc812c71c2965d5c531cca226532070d
 file synthetics/projectlog.py f39adc15a04eafc7d4b235633665124aa92dd189c557b181c147203e0faff145
 file synthetics/projectpush.py 8f208410ce94e3b51defb2b1d9fbed67514d282e05745961263362fad124b9c7
 file synthetics/projects.py 69d710e3b97a5c1af566d70e66fc9a7762ff072091dd9c6bff80a25ba4632535
 file synthetics/projectservice.py b65acec88b54a80c24dab7835fd5a830ff801e42dde574a8046537030fe5fbcc
-file synthetics/projectstore/postgres.py 55f2437eff6e5cf28c0c36b4c76540d391456b0829635f27c731296203569610
+file synthetics/projectstore/postgres.py 72d31dafd8fce065acf079725422efc06b393201b08135f6b38f39bc7a5ec49f
 file synthetics/roster.py b41713e8d05c2358fd64002bcfbfccf2445697621cb1692b68521338a92de976

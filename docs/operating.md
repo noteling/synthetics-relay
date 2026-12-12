@@ -212,8 +212,12 @@ under the same number, is refused and nothing is changed.
 The one route without a token, for a load balancer, a container health check or a monitor. It answers whether this
 copy can serve; it names no tenant, employee, project, token or count. The body always has the keys `ok`, `error`,
 `schema` (the relay schema version in the database), `projects` (`on` when the project routes serve, else
-`disabled`), `project_schema` (the project schema version, when `projects` is `on`) and `pin` (the engine commit in
-relay/PROJECTS_PIN). 200 with `"ok": true` when all of these hold, else 503 with `Retry-After` and one reason code:
+`disabled`), `project_schema` (the project schema version, when `projects` is `on`), `pin` (the engine commit in
+relay/PROJECTS_PIN), `pin_files` (the files PROJECTS_PIN lists, `{name: sha256}`, null when the pin is unreadable) and
+`engine_version` (the installed engine's version, null when none is installed). A laptop's `synthetics company join`
+hashes its own engine's copies of `pin_files` and refuses to join on any difference (`pin_mismatch`, naming which side
+to upgrade) or when the list is missing (`pin_unverifiable`); the relay's own pin check uses the same engine function
+(CD4b). 200 with `"ok": true` when all of these hold, else 503 with `Retry-After` and one reason code:
 
 | reason (`error`) | means | do |
 |---|---|---|
