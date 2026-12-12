@@ -155,6 +155,71 @@ def cmd_token_revoke(args, out, stdin):
     _with_control(args, lambda c: c.revoke_token(token))
 
 
+def cmd_token_revoke_id(args, out, stdin):
+    """By token id (from `token list`): for a token whose secret is gone, such as one a failed issue-batch left."""
+    if args.listed_id.startswith("rly_"):   # the token text itself: refuse without echoing it back
+        raise SystemExit("token revoke-id: give the id `token list` shows, not the token; to revoke by the token, "
+                         "use `token revoke` with the token on stdin")
+    if not _with_control(args, lambda c: c.revoke_token_id(args.tenant, args.listed_id)):
+        raise SystemExit("token revoke-id: %s is not a live token of %s" % (args.listed_id, args.tenant))
+    print("%s\trevoked" % args.listed_id, file=out)
+
+
+# ---- IT's batch commands (corp deploy CD4b part A; relay/batch.py) ---------------------------------------------
+def cmd_token_issue_batch(args, out, stdin):
+    from . import batch
+    try:
+        rows = batch.read_employees(args.employees)
+    except batch.BatchError as exc:
+        raise SystemExit("%s: %s\nnothing was issued" % (args.cmd_name, exc))
+    control = _control(args)
+    try:
+        batch.issue_batch(control, args, rows, out)
+    except batch.BatchError as exc:
+        raise SystemExit("%s: %s" % (args.cmd_name, exc))
+    finally:
+        control.close()
+
+
+def cmd_grant_batch(args, out, stdin):
+    from . import batch
+    try:
+        rows = batch.read_employees(args.employees)
+    except batch.BatchError as exc:
+        raise SystemExit("%s: %s\nnothing was granted" % (args.cmd_name, exc))
+    service, conninfo = _engine(args)
+    try:
+        targets = batch.parse_targets(args.company, args.project, service.PROJECT_NAME)
+    except batch.BatchError as exc:
+        raise SystemExit("%s: %s; nothing was granted" % (args.cmd_name, exc))
+
+    def known(c):
+        return any(t["id"] == args.tenant for t in c.tenants())
+    if not _with_control(args, known):
+        raise SystemExit("%s: no such tenant; nothing was granted" % args.cmd_name)
+    stores = {}
+    try:
+        for name, _mode in targets:  # every log is opened (so checked to exist) before any grant (b3)
+            try:
+                if name == "company":
+                    stores[name] = service.open_company(conninfo, args.tenant)
+                else:
+                    stores[name] = service.open_server_project(conninfo, args.tenant, name)
+            except LookupError:
+                raise SystemExit("%s: %s; nothing was granted" % (
+                    args.cmd_name, "no company log for %s (company add makes it)" % args.tenant if name == "company"
+                    else "no project %s (project add makes it)" % name))
+            except service.pg.SchemaError as exc:
+                raise SystemExit("%s: %s; nothing was granted" % (args.cmd_name, exc))
+        try:
+            batch.grant_batch(stores, targets, rows, out)
+        except batch.BatchError as exc:
+            raise SystemExit("%s: %s" % (args.cmd_name, exc))
+    finally:
+        for st in stores.values():
+            st.close()
+
+
 def cmd_route_add(args, out, stdin):
     _with_control(args, lambda c: c.add_route(args.tenant, args.sender, args.recipient, both=args.both))
 
@@ -778,6 +843,21 @@ def parser():
     t = token.add_parser("list"); t.add_argument("tenant"); t.set_defaults(func=cmd_token_list, cmd_name="token list")
     t = token.add_parser("revoke", help="reads the token from stdin")
     t.set_defaults(func=cmd_token_revoke, cmd_name="token revoke")
+
+    t = token.add_parser("revoke-id", help="revoke by token id (from token list), when the token itself is gone")
+    t.add_argument("tenant"); t.add_argument("listed_id")   # a name without "token": test_no_command_takes_a_token_in_argv
+    t.set_defaults(func=cmd_token_revoke_id, cmd_name="token revoke-id")
+    t = token.add_parser("issue-batch", help="one token per row of FILE (person,employee-id) into new folder D: "
+                         "D/<person>/<employee-id>.token; all or none")
+    t.add_argument("tenant"); t.add_argument("--employees", required=True, metavar="FILE")
+    t.add_argument("--out-dir", dest="out_dir", required=True, metavar="D")
+    t.set_defaults(func=cmd_token_issue_batch, cmd_name="token issue-batch")
+    t = sub.add_parser("grant-batch", help="grant the company log and projects to every employee in FILE; stops at "
+                       "the first error, rerun completes it")
+    t.add_argument("tenant"); t.add_argument("--employees", required=True, metavar="FILE")
+    t.add_argument("--company", required=True, choices=["read", "write"], help="mode on the company log")
+    t.add_argument("--project", action="append", default=[], metavar="NAME:MODE", help="repeat for each project")
+    t.set_defaults(func=cmd_grant_batch, cmd_name="grant-batch")
 
     route = sub.add_parser("route").add_subparsers(dest="sub", required=True)
     t = route.add_parser("add"); t.add_argument("tenant"); t.add_argument("sender"); t.add_argument("recipient")

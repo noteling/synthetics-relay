@@ -129,6 +129,12 @@ class Control(object):
         self.conn.execute("UPDATE tokens SET revoked_at = ? WHERE sha256 = ? AND revoked_at IS NULL",
                           (format_ts(_now()), token_sha(token)))
 
+    def revoke_token_id(self, tenant_id, token_id):
+        """Revoke by token id (from `token list`); True when a live token of the tenant was revoked."""
+        cur = self.conn.execute("UPDATE tokens SET revoked_at = ? WHERE tenant_id = ? AND id = ? AND revoked_at "
+                                "IS NULL", (format_ts(_now()), tenant_id, token_id))
+        return cur.rowcount == 1
+
     def lookup(self, token):
         """Active token -> {token_id, tenant_id, kind, label, host}; None when unknown, revoked or tenant disabled."""
         row = self.conn.execute(

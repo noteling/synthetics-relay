@@ -122,6 +122,8 @@ python -m relay --data DIR tenant add NAME | tenant list | tenant disable T
 python -m relay --data DIR tenant export-metadata T FILE | tenant delete T --confirm T   # export has no bodies
 python -m relay --data DIR token issue T relay EMPLOYEE_ID --host LABEL   # printed once
 python -m relay --data DIR token list T | token revoke                   # revoke reads the token from stdin
+python -m relay --data DIR token issue-batch T --employees FILE --out-dir D   # D/<person>/<employee-id>.token
+python -m relay --pg-conninfo-file F grant-batch T --employees FILE --company MODE [--project NAME:MODE ...]
 python -m relay --data DIR route add T FROM TO [--both] | route remove T FROM TO | route list T
 python -m relay --data DIR sweep
 python -m relay --data DIR serve --public-url https://... [--host H --port P]   # refuses non-https unless --insecure-dev
