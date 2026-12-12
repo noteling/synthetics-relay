@@ -161,9 +161,20 @@ class InitFresh(InitCase):
                            "application_name=su-tool" % (self.cluster.root, pgcluster_admin(), SECRET), "su2")
         with _no_engine():
             self.init(su=su)
-        d = _conninfo_dict(self.read(self.owner_file))
-        self.assertEqual((d.get("sslmode"), d.get("connect_timeout")), ("disable", "7"))
-        self.assertNotIn("application_name", d)
+        for path in (self.owner_file, self.app_file):
+            d = _conninfo_dict(self.read(path))
+            self.assertEqual((d.get("sslmode"), d.get("connect_timeout")), ("disable", "7"))
+            self.assertNotIn("application_name", d)
+
+    # CD5 (Codex g5, 12-12): with no connect_timeout from IT, both files get 10, the number a laptop's company join
+    # is built on; one IT gave is kept (above: 7).
+    def test_connect_timeout_10_when_the_superuser_string_has_none(self):
+        self.assertNotIn("connect_timeout", _conninfo_dict(self.read(self.su_file)))
+        with _no_engine():
+            self.init()
+        for path in (self.owner_file, self.app_file):
+            self.assertEqual(_conninfo_dict(self.read(path)).get("connect_timeout"), "10")
+        self.assertNotIn("connect_timeout", _conninfo_dict(self.read(self.su_file)))
 
     def test_passwords_are_hashed_on_this_side(self):
         # The session's own default is md5: a password sent in clear would be stored as md5, so SCRAM here means the
