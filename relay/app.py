@@ -1,9 +1,9 @@
 """WSGI app. Plain callable: tests call it in-process; `serve` runs it under waitress behind a TLS proxy.
 
-Every route needs a `relay` bearer token. The tenant and the employee come only from that token
-(tenancy.scope_for); no handler reads a tenant or sender from the URL, query or body. The project memory routes
-(/v1/project..., /v1/runs/...; storage P3b) are relay/projects.py: the same token, clock and rate checks, then the
-engine's projectservice on a Postgres relay, 404 projects_disabled otherwise.
+Every route but GET /v1/health (corp deploy CD2: no token, no tenant data) needs a `relay` bearer token. The tenant
+and the employee come only from that token (tenancy.scope_for); no handler reads a tenant or sender from the URL,
+query or body. The project memory routes (/v1/project..., /v1/runs/...; storage P3b) are relay/projects.py: the same
+token, clock and rate checks, then the engine's projectservice on a Postgres relay, 404 projects_disabled otherwise.
 """
 from __future__ import annotations
 
@@ -23,6 +23,7 @@ from . import projects, tenancy
 from .core import LEASE_S, MAILBOX_CAP, MESSAGE_RE, check_lease
 from .storage import open_storage
 from .storage.postgres import psycopg
+from .storage.sqlite import migration_sha
 
 # q5: a database that cannot serve (the server is gone, the connection was terminated, the socket is missing) is an
 # outage: 503 with Retry-After on every route, never the server's bare 500. Any other driver error stays a 500 (a bug).
@@ -35,6 +36,11 @@ MAX_IDS = 50
 PAGE_RE = re.compile(r"^p[0-9]{1,18}$")
 
 Route = namedtuple("Route", "method path handler auth")
+
+# Corp deploy CD2 (ruling e2): GET /v1/health needs no token and names no tenant data. A copy keeps its answer this
+# many seconds, so an unauthenticated caller cannot make every probe open database connections.
+HEALTH_PATH = "/v1/health"
+HEALTH_CACHE_S = 2.0
 
 
 class HTTPError(Exception):
@@ -172,6 +178,9 @@ class App(object):
         self._fault_lock = threading.Lock()
         self._faults_fired = set()
         self.projects = projects.Mount(self.control)  # storage P3b: /v1/project... and /v1/runs/...
+        self.health_cache_s = HEALTH_CACHE_S
+        self._health_lock = threading.Lock()
+        self._health_cached = None
 
     def fault(self, kind, ids):
         """A1 test hook (FAULT_ENV): no-op unless serve set faults[kind] and this request committed some ids."""
@@ -197,6 +206,51 @@ class App(object):
                 self._clock_checked = mono
             return self._skew
 
+    def health(self):
+        """(status, body, headers) for GET /v1/health: the last answer while it is younger than health_cache_s,
+        else a fresh check. One check at a time per copy: concurrent probes wait for it and share it."""
+        with self._health_lock:
+            mono = time.monotonic()
+            if self._health_cached is not None and mono - self._health_cached[0] < self.health_cache_s:
+                status, body, headers = self._health_cached[1]
+            else:
+                status, body, headers = self._health_check()
+                self._health_cached = (mono, (status, body, headers))
+            return status, dict(body), list(headers)
+
+    def _health_check(self):
+        try:
+            pin = projects.read_pin()[0]
+        except (OSError, ValueError):
+            pin = None
+        on = self.projects.ready()
+        body = {"ok": False, "error": None, "schema": None, "projects": "on" if on else "disabled",
+                "project_schema": None, "pin": pin}
+
+        def down(code, retry="5"):
+            body["error"] = code
+            return 503, body, [("Retry-After", retry)]
+
+        try:
+            applied = self.control._applied()
+            body["schema"] = max(applied) if applied else 0
+            known = {v: migration_sha(stmts) for v, _name, stmts in self.control.migrations}
+            if any(known.get(v) != sha for v, sha in applied.items()):
+                return down("schema_mismatch")
+            if any(v not in applied for v in known):
+                return down("schema_behind")
+            if abs(self.skew(force=True)) > MAX_SKEW_S:
+                return down("clock_skew", "60")
+            if on:
+                body["project_schema"], code = self.projects.schema_state()
+                if code:
+                    return down(code)
+        except STORE_DOWN as exc:
+            sys.stderr.write("relay: health: store unavailable (%s)\n" % type(exc).__name__)
+            return down("store_unavailable")
+        body["ok"] = True
+        return 200, body, []
+
     def close(self):
         self.control.close()
 
@@ -211,6 +265,10 @@ class App(object):
     def handle(self, environ):
         path = environ.get("PATH_INFO") or "/"
         method = environ.get("REQUEST_METHOD", "GET")
+        if path == HEALTH_PATH:
+            if method != "GET":
+                return 405, {"error": "method not allowed"}, [("Allow", "GET")]
+            return self.health()
         if projects.is_project_path(path):
             # Project memory (P3b): the engine's contract decides the method and the route; same auth as below.
             route = Route(method, path, None, "relay")

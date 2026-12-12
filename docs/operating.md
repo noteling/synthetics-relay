@@ -138,6 +138,27 @@ the version. Postgres: only the owner's `migrate` applies them (deploy step 4). 
 refuses any other, so stop the copies, run `migrate` with the new relay's owner file, then start the new copies. A database that records a migration this relay does not have (a newer relay wrote it), or a different one
 under the same number, is refused and nothing is changed.
 
+## Health check (`GET /v1/health`, corp deploy CD2)
+The one route without a token, for a load balancer, a container health check or a monitor. It answers whether this
+copy can serve; it names no tenant, employee, project, token or count. The body always has the keys `ok`, `error`,
+`schema` (the relay schema version in the database), `projects` (`on` when the project routes serve, else
+`disabled`), `project_schema` (the project schema version, when `projects` is `on`) and `pin` (the engine commit in
+relay/PROJECTS_PIN). 200 with `"ok": true` when all of these hold, else 503 with `Retry-After` and one reason code:
+
+| reason (`error`) | means | do |
+|---|---|---|
+| **store_unavailable** | the database did not answer (server down, connection dropped) | check Postgres; the copy reconnects by itself |
+| **schema_behind** | the database lacks a migration this relay has (restored from an older backup?) | the owner runs `migrate` |
+| **schema_mismatch** | the database has a migration this relay doesn't know, or a different one under its number | a newer relay migrated it: run the newer relay |
+| **clock_skew** | this copy's clock and the database's differ by more than 5 s (`Retry-After: 60`) | fix NTP on the copy's host |
+| **project_schema_behind** | the project schema lacks a migration the engine at the pin has, or was never made | the owner runs `project migrate` |
+| **project_schema_mismatch** | the project schema has a migration this engine doesn't know, or a changed one | run the relay whose pin matches |
+
+`projects: disabled` is not a failure (a SQLite relay, or no engine installed): the mail routes still serve, and
+`/v1/project...` answers 404 `projects_disabled`. A copy keeps its answer for 2 s, so probes cannot make it open
+database connections faster than that; GET only (any other method is 405). Like every route, put it behind the TLS
+proxy; if the monitor sits outside, let the proxy pass `/v1/health` without client auth.
+
 ## Moving from the pre-r1 layout (`migrate-legacy`, P0 r1 S6)
 Relays before P0 r1 (R1-R4) kept `control.sqlite3` (tenants, tokens) and one `tenants/<id>.sqlite3` per tenant. The
 new relay refuses such a directory (and every command on it) so it never starts empty over old mail. To move:

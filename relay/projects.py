@@ -151,6 +151,29 @@ class Mount(object):
                 self._ready = True
             return self.service is not None
 
+    def schema_state(self):
+        """(project schema version or None, reason code or None) for GET /v1/health (corp deploy CD2), after
+        ready() said the routes are on. Opens one connection as the relay copy's own login and writes nothing
+        (create=False); migrating=True only lets it read a schema that is behind instead of refusing it. A newer or
+        changed migration is project_schema_mismatch, a missing one project_schema_behind, and so is no projects
+        schema at all (the engine is installed but nobody ran `project migrate`). Other driver errors propagate (the
+        caller answers store_unavailable)."""
+        pg = self.service.pg
+        try:
+            be = pg.PostgresProjectBackend(self._conninfo, "t-health", "health", migrating=True)
+        except pg.SchemaError:
+            return None, "project_schema_mismatch"
+        except pg.psycopg.errors.InvalidSchemaName:
+            return None, "project_schema_behind"
+        try:
+            applied = be._applied()
+        finally:
+            be.close()
+        version = max(applied) if applied else 0
+        if any(v not in applied for v, _name, _stmts in pg.MIGRATIONS):
+            return version, "project_schema_behind"
+        return version, None
+
     def serve(self, scope, method, path, environ, query, limit):
         """(status, payload, headers) for one authenticated project request."""
         if not self.ready():
