@@ -1,0 +1,39 @@
+# synthetics-relay on Postgres without containers (corp deploy CD1). One copy per instance, named by its port:
+#   systemctl enable --now synthetics-relay@8080 synthetics-relay@8081
+# Layout (docs/operating.md, "Deploy with Postgres", "Running the copies", systemd):
+#   /opt/synthetics-relay/app     this repository at the release commit
+#   /opt/synthetics-relay/engine  python3 app/scripts/deploy-check.py archive <synthetic checkout> engine
+#   /opt/synthetics-relay/venv    pip install --require-hashes -r app/requirements.txt -r app/requirements-postgres.txt
+#   /etc/synthetics-relay/app.conninfo  the app login's file, owner synthetics-relay, mode 0600
+#   /etc/synthetics-relay/relay.env     RELAY_PUBLIC_URL=https://... (the address clients use, behind your TLS proxy)
+# The copies listen on 127.0.0.1 only; the TLS proxy in front of them forwards to each port.
+[Unit]
+Description=synthetics-relay copy on port %i (Postgres)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=synthetics-relay
+Group=synthetics-relay
+WorkingDirectory=/opt/synthetics-relay/app
+Environment=PYTHONPATH=/opt/synthetics-relay/app:/opt/synthetics-relay/engine PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1
+EnvironmentFile=/etc/synthetics-relay/relay.env
+ExecStartPre=/opt/synthetics-relay/venv/bin/python /opt/synthetics-relay/app/scripts/deploy-check.py engine /opt/synthetics-relay/engine
+ExecStart=/opt/synthetics-relay/venv/bin/python -m relay --pg-conninfo-file /etc/synthetics-relay/app.conninfo serve --host 127.0.0.1 --port %i
+Restart=on-failure
+RestartSec=5
+UMask=0077
+NoNewPrivileges=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectSystem=strict
+ProtectHome=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+
+[Install]
+WantedBy=multi-user.target
