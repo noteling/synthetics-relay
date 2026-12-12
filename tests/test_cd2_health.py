@@ -6,7 +6,7 @@ copy's clock agrees with the database's, and, when the project routes are on, th
 at PROJECTS_PIN. 200 {"ok": true, ...} when all hold; 503 {"ok": false, "error": <reason code>} with Retry-After
 otherwise. Reason codes: store_unavailable, schema_behind, schema_mismatch, clock_skew, project_schema_behind,
 project_schema_mismatch. The body always has the same keys: ok, error, schema, projects ("on" | "disabled"),
-project_schema, pin (the PROJECTS_PIN commit). A driver's message (it can name the host and the login) never
+project_schema, pin (the PROJECTS_PIN commit), pin_files and engine_version (CD4b, tests/test_cd4b_pin.py). A driver's message (it can name the host and the login) never
 appears. Every other method is 405 with Allow: GET. The result is kept per copy for HEALTH_CACHE_S, so an
 unauthenticated caller cannot make each probe open database connections.
 """
@@ -22,7 +22,7 @@ from relay.storage import postgres as pg_backend
 from tests.helpers import A1, RelayCase, bearer, call
 
 psycopg = pg_backend.psycopg
-KEYS = {"ok", "error", "schema", "projects", "project_schema", "pin"}
+KEYS = {"ok", "error", "schema", "projects", "project_schema", "pin", "pin_files", "engine_version"}
 
 
 def health(app, method="GET", headers=None):

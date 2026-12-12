@@ -220,12 +220,14 @@ class App(object):
 
     def _health_check(self):
         try:
-            pin = projects.read_pin()[0]
+            pin, pin_files = projects.read_pin()
         except (OSError, ValueError):
-            pin = None
+            pin, pin_files = None, None
         on = self.projects.ready()
+        # CD4b: pin_files and engine_version let a laptop's `company join` check it runs the pinned engine code.
         body = {"ok": False, "error": None, "schema": None, "projects": "on" if on else "disabled",
-                "project_schema": None, "pin": pin}
+                "project_schema": None, "pin": pin, "pin_files": pin_files,
+                "engine_version": projects.engine_version()}
 
         def down(code, retry="5"):
             body["error"] = code

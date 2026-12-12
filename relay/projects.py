@@ -58,19 +58,53 @@ def read_pin(path=PIN):
     return commit, files
 
 
-def check_engine(root, files):
-    """None when every pinned file under root (the directory holding the synthetics package) hashes as pinned;
-    else the first difference, by name."""
+def _pinned_differences(root, files):
+    """The relay's copy of the engine's companyjoin.pinned_differences (corp deploy CD4b, pin rule h1 condition 3):
+    names in files whose file under root is missing, unreadable or does not hash (sha256 of the raw bytes) as listed;
+    sorted. Used only when the installed engine has no companyjoin (older than CD4, so it can never match a pin that
+    lists synthetics/companyjoin.py); tests/test_cd4b_pin.py checks the two give the same answers."""
+    differ = []
     for name in sorted(files):
-        path = os.path.join(root, *name.split("/"))
         try:
-            with open(path, "rb") as fh:
+            with open(os.path.join(root, *str(name).split("/")), "rb") as fh:
                 data = fh.read()
         except OSError:
-            return "%s is missing" % name
+            differ.append(name)
+            continue
         if hashlib.sha256(data).hexdigest() != files[name]:
-            return "%s differs from PROJECTS_PIN" % name
-    return None
+            differ.append(name)
+    return differ
+
+
+def pinned_differences_fn():
+    """The one hash of pinned files: the installed engine's companyjoin.pinned_differences, the same function a
+    laptop's `synthetics company join` uses against /v1/health's pin_files; the relay's copy when there is none."""
+    try:
+        from synthetics.companyjoin import pinned_differences
+    except ImportError:
+        return _pinned_differences
+    return pinned_differences
+
+
+def check_engine(root, files):
+    """None when every pinned file under root (the directory holding the synthetics package) hashes as pinned;
+    else the first difference by name, and how many more."""
+    differ = pinned_differences_fn()(root, files)
+    if not differ:
+        return None
+    more = " (and %d more)" % (len(differ) - 1) if len(differ) > 1 else ""
+    return "%s is missing or differs from PROJECTS_PIN%s" % (differ[0], more)
+
+
+def engine_version():
+    """The installed engine's synthetics.__version__ for GET /v1/health (CD4b), or None when no engine is installed
+    or it names no version string."""
+    try:
+        import synthetics
+    except ImportError:
+        return None
+    version = getattr(synthetics, "__version__", None)
+    return version if isinstance(version, str) else None
 
 
 def load_engine(conninfo, pin=PIN):
