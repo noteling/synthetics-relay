@@ -454,6 +454,25 @@ def cmd_project_add(args, out, stdin):
 # grant arrives closed), then loads it into P's empty log on the owner login, in one transaction with one `import`
 # audit row (the bundle sha256, the pushing host). --resume continues after the server's head when every entry already
 # here equals the bundle's. Then the host runs `project push P --confirm FILE`.
+def cmd_project_preflight(args, out, stdin):
+    from . import preflight
+    service, conninfo = _engine(args)
+    if not service.PROJECT_NAME.fullmatch(args.project) or args.project == "company":
+        raise SystemExit("project preflight: invalid project name")
+
+    def check(control):
+        if not control.is_owner:
+            raise SystemExit("project preflight: owner login required")
+        if not any(t["id"] == args.tenant for t in control.tenants()):
+            raise SystemExit("project preflight: no such tenant")
+
+    try:
+        _with_control(args, check)
+        preflight.report(service, conninfo, args, out)
+    except (service.pg.SchemaError, service.pg.psycopg.Error, service.ProjectError) as exc:
+        raise SystemExit("project preflight: server read failed (%s)" % type(exc).__name__)
+
+
 def cmd_project_import(args, out, stdin):
     by = _by(args)
     service, _conninfo = _engine(args)
@@ -882,6 +901,9 @@ def parser():
     t.set_defaults(func=cmd_project_migrate, cmd_name="project migrate")
     t = project.add_parser("add"); t.add_argument("tenant"); t.add_argument("project")
     t.set_defaults(func=cmd_project_add, cmd_name="project add")
+    t = project.add_parser("preflight", help="compare laptop bundles and the server before importing (read only)")
+    t.add_argument("tenant"); t.add_argument("project"); t.add_argument("files", nargs="+", metavar="FILE")
+    t.set_defaults(func=cmd_project_preflight, cmd_name="project preflight")
     t = project.add_parser("import", help="FILE: a bundle from `synthetics project push P --out` (storage P5a); "
                                           "makes P closed if missing, into an empty log or --resume over an equal "
                                           "prefix")
