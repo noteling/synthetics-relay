@@ -247,6 +247,10 @@ class RolesTest(PgDatabase):
             return conn.execute("SELECT has_table_privilege('relay.' || %s, %s)", (table, right)).fetchone()[0]
         for table in ("message_ids", "messages", "questions", "counters"):
             self.assertEqual([has(table, r) for r in ("SELECT", "INSERT", "UPDATE")], [True] * 3, table)
+        self.assertEqual([has("pennant", r) for r in ("SELECT", "INSERT", "UPDATE")], [True, True, False])
+        for col in ("body", "state", "employee", "item", "tenant_id", "digest", "direction", "seq"):
+            self.assertEqual(conn.execute("SELECT has_column_privilege('relay.pennant', %s, 'UPDATE')",
+                                          (col,)).fetchone()[0], col in ("body", "state"), col)
         for table in ("tenants", "tokens", "routes", "schema_migrations"):
             self.assertEqual([has(table, r) for r in ("SELECT", "INSERT", "UPDATE")], [True, False, False], table)
         self.assertTrue(conn.execute("SELECT has_column_privilege('relay.tokens', 'last_used_at', 'UPDATE')")
@@ -262,7 +266,8 @@ class RolesTest(PgDatabase):
 
     def test_rls_hides_other_tenants_rows_in_every_tenant_table(self):
         conn = self.app_s.conn
-        for table in backend.RLS_TABLES:
+        self.a.pennant().put("out", A1, "x", "hello")
+        for table in backend.RLS_TABLES + ("pennant",):
             with conn.transaction():
                 conn.execute("SELECT set_config('relay.tenant', %s, true)", (self.ta,))
                 mine = conn.execute("SELECT count(*) FROM %s WHERE tenant_id = %%s" % table, (self.ta,)).fetchone()[0]

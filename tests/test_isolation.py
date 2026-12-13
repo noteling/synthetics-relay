@@ -1,6 +1,7 @@
 """Two-tenant isolation over every route. Both tenants use the same employee IDs and the same message ids;
 only the canary bodies differ. Routes come from relay.app.ROUTES, so a new route is covered without editing this."""
 import unittest
+import json
 
 from relay.app import ROUTES
 
@@ -15,11 +16,13 @@ class IsolationTest(RelayCase):
         self.send_ok(self.a[A1], [env(1, A1, A2, body="CANARY-A")])
         self.send_ok(self.b[A1], [env(1, A1, A2, body="CANARY-B")])
 
-    def test_routes_have_no_tenant_in_path_and_all_need_a_relay_token(self):
+    def test_routes_have_no_tenant_in_path_and_all_need_a_token(self):
         self.assertEqual(sorted((r.method, r.path) for r in ROUTES),
-                         [("GET", "/v1/inbox"), ("GET", "/v1/status"), ("POST", "/v1/ack"), ("POST", "/v1/send")])
+                         [("GET", "/v1/inbox"), ("GET", "/v1/status"), ("POST", "/v1/ack"), ("POST", "/v1/pennant/employee"),
+                          ("POST", "/v1/pennant/hub"), ("POST", "/v1/send")])
         for route in ROUTES:
-            self.assertEqual(route.auth, "relay")
+            self.assertEqual(route.auth, {"/v1/pennant/employee": "pennant",
+                                          "/v1/pennant/hub": "pennant-hub"}.get(route.path, "relay"))
             self.assertEqual(call(self.app, route.method, route.path).code, 401, route.path)
 
     def test_every_route_sees_only_its_own_tenant(self):
@@ -31,6 +34,13 @@ class IsolationTest(RelayCase):
                     resp = call(self.app, "GET", route.path, headers=bearer(t[A1]), query="ids=" + msg_id(1))
                 elif route.path == "/v1/send":
                     resp = self.send(t[A1], [env(2, A1, A2, body="SECOND-" + own)])
+                elif route.path.startswith("/v1/pennant/"):
+                    hub = route.auth == "pennant-hub"
+                    token = self.control.issue_token(t["tenant"], route.auth, "hub" if hub else A2, "mac")
+                    for tenant, name in ((self.a, "A"), (self.b, "B")):
+                        self.open_store(tenant["tenant"]).pennant().put("out" if hub else "in", A2, "x", "CANARY-"+name)
+                    resp = call(self.app, "POST", route.path, json.dumps({"op": "poll"}), bearer(token))
+                    self.assertIn(("CANARY-"+own).encode(), resp.body)
                 else:
                     resp = call(self.app, "POST", route.path, '{"id": "%s", "result": "accepted", '
                                 '"event_id": "event-%s"}\n' % (msg_id(9), own), bearer(t[A2]))
