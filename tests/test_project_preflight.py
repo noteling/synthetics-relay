@@ -63,3 +63,35 @@ class Preflight(Import):
         Path(self.bundle).write_bytes(b"private")
         self.refused("invalid bundle", *args)
         self.assertEqual(self.heads(), {})
+
+    def altered(self, kind, **changes):
+        import hashlib
+        import json
+        path = Path(self.tmp) / "changed.bundle"
+        first, *lines = Path(self.bundle).read_bytes().splitlines()
+        header = json.loads(first)
+        items = [json.loads(line) for line in lines]
+        next(item for item in items if item.get("kind", item["t"]) == kind).update(changes)
+        body = b"".join(json.dumps(item).encode() + b"\n" for item in items)
+        header["body_sha256"] = hashlib.sha256(body).hexdigest()
+        path.write_bytes(json.dumps(header).encode() + b"\n" + body)
+        self.pp.read_bundle(path)
+        return str(path)
+
+    def test_only_source_bytes_differ(self):
+        self.imp()
+        with self.assertRaisesRegex(SystemExit, "divergent at seq 2"):
+            self.check(self.altered("source", bytes_b64="YQ=="))
+
+    def test_only_key_payload_differs(self):
+        self.imp()
+        with self.assertRaisesRegex(SystemExit, "key conflicts 1") as cm:
+            self.check(self.altered("key", payload="private"))
+        self.assertNotIn("private", str(cm.exception))
+        self.assertNotIn("k-1", str(cm.exception))
+
+    def test_extra_grant_not_silently_equal(self):
+        from tests.helpers import A2
+        self.imp()
+        self.cli("project", "grant", self.t, "p", A2, "read")
+        self.assertIn("grant conflicts 0, left-only 1, right-only 0", self.check(self.bundle))
