@@ -1,0 +1,97 @@
+"""Compare existing laptop histories before anyone imports one."""
+from pathlib import Path
+
+from tests.helpers import A1
+from tests.test_p5a_project_import import Import
+
+
+class Preflight(Import):
+    def check(self, *files):
+        return self.cli("project", "preflight", self.t, "p", *files)
+
+    def test_missing_then_equal_without_writes(self):
+        out = self.check(self.bundle)
+        self.assertIn("server missing", out)
+        self.assertIn("file1 head 2", out)
+        self.assertEqual(self.heads(), {})
+        self.imp()
+        before = self.audit()
+        out = self.check(self.bundle)
+        self.assertIn("server vs file1: equal", out)
+        self.assertNotIn("kept", out)
+        self.assertEqual(self.audit(), before)
+
+    def extend(self, name):
+        with self.host() as ps:
+            ps.append([{"kind": "post", "body": {"topic": name, "body": "private"}}], author=A1)
+        return self.export(name)
+
+    def test_prefix_in_both_directions(self):
+        longer = self.extend("long")
+        self.imp(longer)
+        out = self.check(self.bundle, longer)
+        self.assertIn("server vs file1: right is prefix (2 shared)", out)
+        self.assertIn("file1 vs file2: left is prefix (2 shared)", out)
+        self.assertIn("server vs file2: equal", out)
+
+    def test_two_forks_even_when_server_is_their_common_prefix(self):
+        import shutil
+        self.imp()
+        before = self.audit()
+        backup = Path(self.tmp) / "copy"
+        shutil.copytree(self.root, backup)
+        left = self.extend("alice")
+        self.root = backup
+        right = self.extend("bob")
+        with self.assertRaisesRegex(SystemExit, "divergent"):
+            self.check(left, right)
+        self.assertEqual(before, self.audit())
+        self.assertEqual(self.heads()["p"], "head 2")
+
+    def test_conflicting_grant(self):
+        self.imp()
+        self.cli("project", "grant", self.t, "p", A1, "read")
+        with self.assertRaisesRegex(SystemExit, "grant conflicts 1"):
+            self.check(self.bundle)
+
+    def test_owner_and_inputs(self):
+        args = ("project", "preflight", self.t, "p", self.bundle)
+        self.refused("owner", *args, login="app")
+        self.refused("no such tenant", "project", "preflight", "unknown", "p", self.bundle)
+        self.refused("project mismatch", "project", "preflight", self.t, "q", self.bundle)
+        self.refused("not readable", *args, self.bundle + ".missing")
+        Path(self.bundle).write_bytes(b"private")
+        self.refused("invalid bundle", *args)
+        self.assertEqual(self.heads(), {})
+
+    def altered(self, kind, **changes):
+        import hashlib
+        import json
+        path = Path(self.tmp) / "changed.bundle"
+        first, *lines = Path(self.bundle).read_bytes().splitlines()
+        header = json.loads(first)
+        items = [json.loads(line) for line in lines]
+        next(item for item in items if item.get("kind", item["t"]) == kind).update(changes)
+        body = b"".join(json.dumps(item).encode() + b"\n" for item in items)
+        header["body_sha256"] = hashlib.sha256(body).hexdigest()
+        path.write_bytes(json.dumps(header).encode() + b"\n" + body)
+        self.pp.read_bundle(path)
+        return str(path)
+
+    def test_only_source_bytes_differ(self):
+        self.imp()
+        with self.assertRaisesRegex(SystemExit, "divergent at seq 2"):
+            self.check(self.altered("source", bytes_b64="YQ=="))
+
+    def test_only_key_payload_differs(self):
+        self.imp()
+        with self.assertRaisesRegex(SystemExit, "key conflicts 1") as cm:
+            self.check(self.altered("key", payload="private"))
+        self.assertNotIn("private", str(cm.exception))
+        self.assertNotIn("k-1", str(cm.exception))
+
+    def test_extra_grant_not_silently_equal(self):
+        from tests.helpers import A2
+        self.imp()
+        self.cli("project", "grant", self.t, "p", A2, "read")
+        self.assertIn("grant conflicts 0, left-only 1, right-only 0", self.check(self.bundle))

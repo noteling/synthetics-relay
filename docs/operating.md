@@ -346,6 +346,25 @@ Once, after deploy steps 1-4:
    python -m relay --pg-conninfo-file owner.conninfo project import TENANT P /secure/dir/P.bundle --by LABEL
    synthetics --home H project push P --confirm /secure/dir/P.bundle                               # company.json in place
    ```
+   **Several laptops with history? Stop before the import line.** Collect a separate push bundle from
+   each stopped laptop. Keep them private. On the server, run this as the owner first:
+
+   ```
+   python -m relay --pg-conninfo-file owner.conninfo project preflight TENANT P /secure/a.bundle /secure/b.bundle
+   ```
+
+   `project preflight TENANT P FILE [FILE ...]` numbers files in argument order. It compares every pair,
+   including the server if present.
+   It never creates or closes a project, writes a bundle or imports. The snapshot can go stale: stop
+   writers and repeat after changes. Equal means identical log entries, including source bytes. A prefix
+   means the shorter history ends before the other, with every shared entry identical. If the server
+   is longer, do not import the shorter file. If the server is a nonempty prefix, see --resume below.
+   Review one-sided keys and grants separately: missing from one side does not mean revoked; an import
+   can restore access. Grant comparisons check mode, not attribution. A fork (even between two laptops
+   that both extend the server), different modes for the same employee or different values for the
+   same key returns nonzero. Stop and resolve with the owners; never concatenate or discard histories.
+   A clean comparison is not import validation or permission to merge. Keep each original for recovery.
+
    `project import TENANT P FILE --by LABEL [--resume]` reads the bundle first and refuses one for another project
    before anything is made. It makes P if it is missing, closed exactly as `project add` does: a project that was still
    open on the computer (no grant yet) arrives closed, and only the grants the bundle carries let tokens in. Then, in
