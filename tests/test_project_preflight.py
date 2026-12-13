@@ -95,3 +95,54 @@ class Preflight(Import):
         self.imp()
         self.cli("project", "grant", self.t, "p", A2, "read")
         self.assertIn("grant conflicts 0, left-only 1, right-only 0", self.check(self.bundle))
+
+    def reuse(self, *files):
+        return self.cli("project", "preflight", "--reuse", self.t, "p", *files)
+
+    def test_reuse_two_roots_one_import(self):
+        import shutil
+        from tests.helpers import A2
+        self.imp()
+        self.cli("project", "grant", self.t, "p", A2, "read")
+        before = self.audit()
+        other = Path(self.tmp) / "other"
+        shutil.copytree(self.root, other)
+        second = str(other.parent / "second.bundle")
+        self.pp.export_bundle(other, "p", second, host="host-b")
+        out = self.reuse(self.bundle, second)
+        self.assertIn("left-only 1", out)
+        self.assertIn("skip import", out)
+        self.assertEqual(before, self.audit())
+        self.assertEqual(self.req("GET", "/v1/project/p/state", who=A2), (200, self.host_state()))
+
+    def test_reuse_missing(self):
+        with self.assertRaisesRegex(SystemExit, "server missing"):
+            self.reuse(self.bundle)
+        self.assertEqual(self.heads(), {})
+
+    def test_reuse_refuses_either_prefix_even_after_equal(self):
+        longer = self.extend("long")
+        self.imp()
+        with self.assertRaisesRegex(SystemExit, "log length"):
+            self.reuse(self.bundle, longer)
+        self.imp(longer, "--resume")
+        with self.assertRaisesRegex(SystemExit, "log length"):
+            self.reuse(self.bundle)
+
+    def test_reuse_missing_grant(self):
+        from tests.helpers import A2
+        self.imp()
+        with self.host() as ps:
+            ps.grant(A2, "read", by="operator:david")
+        with self.assertRaisesRegex(SystemExit, "missing grant"):
+            self.reuse(self.export("more"))
+
+    def test_reuse_missing_key(self):
+        self.imp()
+        with self.assertRaisesRegex(SystemExit, "missing key"):
+            self.reuse(self.altered("key", key="other-key"))
+
+    def test_reuse_conflict_still_refused(self):
+        self.imp()
+        with self.assertRaisesRegex(SystemExit, "divergent"):
+            self.reuse(self.altered("source", bytes_b64="YQ=="))
