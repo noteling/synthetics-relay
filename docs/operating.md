@@ -365,6 +365,34 @@ Once, after deploy steps 1-4:
    same key returns nonzero. Stop and resolve with the owners; never concatenate or discard histories.
    A clean comparison is not import validation or permission to merge. Keep each original for recovery.
 
+   **Join without importing twice.** Freeze all writers (including server clients and owner changes)
+   through the last confirmation. Back up both roots and the server first. Check the separate company
+   log below before starting: project preflight cannot reconcile people, policies or delegations.
+   If laptops have independent company histories, stop for owner resolution. Do not overwrite either.
+   For equal project histories with reviewed access, if the server is missing, import **one** agreed
+   file once. If already present, skip that write. Check server grants for every participating token
+   (including read access for each confirming employee); review server-only access and retry keys.
+   On the owner machine run:
+
+   ```
+   python -m relay --pg-conninfo-file owner.conninfo project preflight --reuse TENANT P /secure/a.bundle /secure/b.bundle
+   ```
+
+   This read-only check requires enforced grants, identical logs and every file grant mode and retry
+   key/value present on the server. Server extras are reported as left-only against each file.
+   Neither prefix direction qualifies. On refusal, keep originals and resolve with the owners; do
+   not automatically resume, grant access or merge. On success, skip import. Configure every home
+   on each root for the same server and tenant with its own token. Confirm on each stopped laptop
+   with **its own unchanged file** as above. A clean laptop without a local log needs no push.
+   Confirm checks heads and folds, not all the data compared here. If anything moved, stop and
+   start again with fresh exports. Verify both clients see the same project before restarting.
+
+   If a laptop fails before shared work resumes, keep everyone stopped. Either finish confirmation
+   or, for a coordinated rollback before new writes, remove company.json from every home and restore
+   each renamed log from that root's recorded .pushed file (including company if confirmed). Never
+   overwrite an existing log. Keep the server copy offline and review grants before retrying.
+   After new writes use step 6 and the company export below instead; old backups lack those writes.
+
    `project import TENANT P FILE --by LABEL [--resume]` reads the bundle first and refuses one for another project
    before anything is made. It makes P if it is missing, closed exactly as `project add` does: a project that was still
    open on the computer (no grant yet) arrives closed, and only the grants the bundle carries let tokens in. Then, in

@@ -159,3 +159,47 @@ class Preflight(Import):
         with patch.object(service, "_server_rows", open_snapshot):
             with self.assertRaisesRegex(SystemExit, "not enforced"):
                 self.reuse(self.bundle)
+
+    def test_confirm_both_then_rollback_before_writes(self):
+        import json
+        import shutil
+        from urllib.parse import urlsplit
+        from tests.helpers import A2
+        from tests.test_p3b_projects import jcall
+
+        def transport(method, url, headers, data, timeout):
+            parts = urlsplit(url)
+            status, body, _ = jcall(self.app, method, parts.path, headers["Authorization"].split()[1],
+                                    query=parts.query, raw=data)
+            return status, json.dumps(body).encode()
+
+        initial = self.host_state()
+        other = Path(self.tmp) / "second"
+        shutil.copytree(self.root, other)
+        second = str(other.parent / "b.bundle")
+        self.pp.export_bundle(other, "p", second, host="b")
+        self.imp()
+        self.cli("project", "grant", self.t, "p", A2, "read")
+        self.reuse(self.bundle, second)
+        saved = []
+        for root, who, bundle in [(self.root, A1, self.bundle), (other, A2, second)]:
+            home = root / who
+            home.mkdir()
+            cfg = dict(server="https://relay.invalid", tenant=self.t, token_file="token")
+            for name, value in [("company.json", json.dumps(cfg)), ("token", self.ta[who])]:
+                (home / name).write_text(value)
+                (home / name).chmod(0o600)
+            result = self.pp.confirm(home, "p", bundle, transport=transport)
+            self.assertEqual(result["head"], 2)
+            local = root / "projects/p/memory.sqlite3"
+            self.assertFalse(local.exists())
+            remote = self.E["remote"]
+            client = remote.RemoteProject(remote.load_config(home), "p", me=who, transport=transport)
+            self.assertEqual(client.state(), initial)
+            saved.append((home, Path(result["renamed_to"]), local))
+        self.assertEqual(sum(a == "import" for a, _ in self.audit()), 1)
+        for home, backup, local in saved:
+            (home / "company.json").unlink()
+            backup.rename(local)
+            self.root = home.parent
+            self.assertEqual(self.host_state(), initial)
