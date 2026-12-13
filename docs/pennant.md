@@ -58,3 +58,8 @@ the stored body, not backups or prior database pages. Pending items do not
 expire. Item IDs, body digests and state persist for deduplication until
 tenant deletion; mail sweep, retention and metadata export do not cover
 these queues. Monitor disk use and drain pending queues before retirement.
+
+Final delivered and rejected rows are not pruned: allow space for one
+record per item for the tenant's lifetime. A hub can address any valid
+employee ID within its tenant, even without a corresponding employee token.
+Check the mapping before use: uncollected items stay pending up to the cap.
