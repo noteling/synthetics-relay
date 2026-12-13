@@ -31,9 +31,12 @@ import secrets
 import threading
 from datetime import datetime, timedelta, timezone
 
+from contextlib import contextmanager
+
 from .. import core, tenancy
 from ..core import Reject, ack_event_ok, canonical, correlate, valid_ack, validate_envelope
 from ..tenancy import EMPLOYEE_RE, HOST_RE, TENANT_ID_RE, TOKEN_KINDS, format_ts, token_sha
+from . import pennant
 from .base import SchemaError, Storage, TenantView
 from .sqlite import migration_sha
 
@@ -68,7 +71,7 @@ BOOTSTRAP_SQL = (
 # Tenant tables with Row Level Security and the app's rights on them.
 RLS_TABLES = ("routes", "message_ids", "messages", "questions", "counters")
 # delete_tenant removes these rows, children first, before the tokens and the tenant.
-TENANT_TABLES = ("questions", "messages", "message_ids", "routes", "counters")
+TENANT_TABLES = ("pennant", "questions", "messages", "message_ids", "routes", "counters")
 
 
 def _policy(table):
@@ -126,6 +129,12 @@ MIGRATIONS = (
         "CREATE TABLE rate_buckets (token_id text PRIMARY KEY, level double precision NOT NULL, "
         "updated_at timestamptz NOT NULL)",
         "GRANT SELECT, INSERT, UPDATE ON rate_buckets TO relay_app",
+    )),
+    (3, "Pennant queue", pennant.schema("BIGSERIAL") + (
+        "ALTER TABLE pennant ENABLE ROW LEVEL SECURITY",
+        _policy("pennant"),
+        "GRANT SELECT, INSERT, UPDATE (state, body) ON pennant TO relay_app",
+        "GRANT USAGE ON SEQUENCE pennant_seq_seq TO relay_app",
     )),
 )
 
@@ -368,7 +377,10 @@ class PostgresStorage(Storage):
     def issue_token(self, tenant_id, kind, label, host=None):
         if kind not in TOKEN_KINDS:
             raise ValueError("token kind must be one of %s" % ", ".join(TOKEN_KINDS))
-        if not EMPLOYEE_RE.fullmatch(label or ""):
+        if kind == "pennant-hub":
+            if label != "hub":
+                raise ValueError("pennant-hub requires literal hub in place of an employee")
+        elif not EMPLOYEE_RE.fullmatch(label or ""):
             raise ValueError("label must be an employee ID (employee-<32 hex>)")
         if not HOST_RE.fullmatch(host or ""):
             raise ValueError("--host: letters, digits and . _ -, at most 64")
@@ -392,8 +404,8 @@ class PostgresStorage(Storage):
 
     def tokens(self, tenant_id):
         return [{"id": r[0], "label": r[1], "host": r[2], "created_at": _ts(r[3]), "revoked_at": _ts(r[4]),
-                 "last_used_at": _ts(r[5])} for r in self.conn.execute(
-            "SELECT id, source_label, host, created_at, revoked_at, last_used_at FROM tokens WHERE tenant_id = %s "
+                 "last_used_at": _ts(r[5]), "kind": r[6]} for r in self.conn.execute(
+            "SELECT id, source_label, host, created_at, revoked_at, last_used_at, kind FROM tokens WHERE tenant_id = %s "
             "ORDER BY created_at, id", (tenant_id,))]
 
     def lookup(self, token):
@@ -525,6 +537,18 @@ class PostgresTenant(TenantView):
         """A transaction scoped to this tenant (Row Level Security)."""
         tx = _TenantTx(self.conn, self.tenant_id)
         return tx
+
+    def pennant(self):
+        return pennant.Queue(self.tenant_id, self._pennant_tx)
+
+    @contextmanager
+    def _pennant_tx(self, mailbox=None):
+        with self._tx() as conn:
+            if mailbox:
+                # Serialize admission to one queue across copies (SQLite uses BEGIN IMMEDIATE).
+                conn.execute("SELECT pg_advisory_xact_lock(%s, hashtext(%s))",
+                             (0x70656E, ":".join((self.tenant_id,) + mailbox)))
+            yield lambda sql, args: conn.execute(sql.replace("?", "%s"), args)
 
     def counter(self, employee, name):
         with self._tx() as conn:
