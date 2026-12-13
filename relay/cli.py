@@ -407,7 +407,7 @@ def _owner_project(args, create=False):
     if not _with_control(args, known):
         raise SystemExit("%s: no such tenant" % args.cmd_name)
     try:
-        return service.open_server_project(conninfo, args.tenant, name, create=create)
+        return service, service.open_server_project(conninfo, args.tenant, name, create=create)
     except service.pg.SchemaError as exc:
         raise SystemExit("%s: %s" % (args.cmd_name, exc))
     except service.ProjectError as exc:  # bad_project: the name check above already refuses it
@@ -436,8 +436,7 @@ def cmd_project_migrate(args, out, stdin):
 def cmd_project_add(args, out, stdin):
     """Makes the project closed: its grants are enforced from the start, so no token of the tenant reads or writes
     it until `project grant` (a single-box project is open until its first grant; a company one never is)."""
-    ps = _owner_project(args, create=True)
-    service = sys.modules[type(ps).__module__]
+    service, ps = _owner_project(args, create=True)
     try:
         if not hasattr(service, "make_closed"):
             raise SystemExit("%s: the engine at PROJECTS_PIN has no make_closed (storage P5a)" % args.cmd_name)
@@ -472,7 +471,7 @@ def cmd_project_import(args, out, stdin):
                          % (args.cmd_name, project, args.project))
     ps = None
     try:  # one handler for making, closing and loading P: the database refuses a login that is not the owner's
-        ps = _owner_project(args, create=True)
+        _service, ps = _owner_project(args, create=True)
         service.make_closed(ps, by="operator:%s" % by)
         res = service.import_project_bundle(ps, args.file, by=by, resume=args.resume)
         granted = len(ps.grants())  # the project's grants now, not only those this bundle added (a resume adds none)
@@ -519,7 +518,7 @@ def cmd_project_export(args, out, stdin):
     service, _conninfo = _engine(args)
     if not hasattr(service, "export_project_bundle"):
         raise SystemExit("%s: the engine at PROJECTS_PIN has no project export (storage P5b)" % args.cmd_name)
-    ps = _owner_project(args)
+    _service, ps = _owner_project(args)
     try:
         res = service.export_project_bundle(ps, args.out)
     except (service.ProjectError, OSError, service.pg.psycopg.Error) as exc:
@@ -534,10 +533,11 @@ def cmd_project_export(args, out, stdin):
 
 
 def cmd_project_grant(args, out, stdin):
-    ps = _owner_project(args)
+    service, ps = _owner_project(args)
     try:
         ps.grant(args.employee, args.mode, by="relay-owner")
-    except Exception as exc:  # the engine's ProjectError: an employee id or mode it refuses
+    # relay_app cannot grant; other database errors are not owner refusals.
+    except (service.ProjectError, service.pg.psycopg.errors.InsufficientPrivilege) as exc:
         raise SystemExit("%s: %s" % (args.cmd_name, exc))
     finally:
         ps.close()
@@ -545,7 +545,7 @@ def cmd_project_grant(args, out, stdin):
 
 
 def cmd_project_revoke(args, out, stdin):
-    ps = _owner_project(args)
+    _service, ps = _owner_project(args)
     try:
         removed = ps.revoke(args.employee, by="relay-owner")
     finally:
@@ -561,8 +561,7 @@ def cmd_project_redact(args, out, stdin):
     reason = (args.reason or "").strip()
     if not reason or any(ord(ch) < 32 for ch in reason):
         raise SystemExit("%s: --reason says why (one line, kept in the tombstone)" % args.cmd_name)
-    ps = _owner_project(args)
-    service = sys.modules[type(ps).__module__]
+    service, ps = _owner_project(args)
     try:
         res = ps.redact(args.entry, reason=reason, by="relay-owner")
     except service.ProjectError as exc:
@@ -585,7 +584,7 @@ def cmd_project_list(args, out, stdin):
                                       (args.tenant,))]
     for name in names:
         args.project = name
-        ps = _owner_project(args)
+        _service, ps = _owner_project(args)
         try:
             grants = ",".join("%s=%s" % (g["employee"], g["mode"]) for g in ps.grants())
             print("%s\thead %d\t%s" % (name, ps.head_seq(), grants or "-"), file=out)
@@ -636,10 +635,11 @@ def cmd_company_add(args, out, stdin):
 
 
 def cmd_company_grant(args, out, stdin):
-    _service, cs = _owner_company(args)
+    service, cs = _owner_company(args)
     try:
         cs.grant(args.employee, args.mode, by="relay-owner")
-    except Exception as exc:  # the engine's ProjectError
+    # relay_app cannot grant; other database errors are not owner refusals.
+    except (service.ProjectError, service.pg.psycopg.errors.InsufficientPrivilege) as exc:
         raise SystemExit("%s: %s" % (args.cmd_name, exc))
     finally:
         cs.close()
