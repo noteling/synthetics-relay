@@ -353,7 +353,8 @@ Once, after deploy steps 1-4:
    python -m relay --pg-conninfo-file owner.conninfo project preflight TENANT P /secure/a.bundle /secure/b.bundle
    ```
 
-   Files are numbered in argument order. This compares every pair, including the server if present.
+   `project preflight TENANT P FILE [FILE ...]` numbers files in argument order. It compares every pair,
+   including the server if present.
    It never creates or closes a project, writes a bundle or imports. The snapshot can go stale: stop
    writers and repeat after changes. Equal means identical log entries, including source bytes. A prefix
    means the shorter history ends before the other, with every shared entry identical. If the server
