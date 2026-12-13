@@ -1,5 +1,6 @@
 """A2: each direction has one writer and one reader; no ambient mail grants."""
 import json
+import threading
 
 from tests.helpers import A1, A2, RelayCase, bearer, call
 from tests.test_cli import run
@@ -61,6 +62,34 @@ class API(RelayCase):
         self.assertEqual(self.req(self.b, "status", item=key["item"]), {"state": None})
         self.req(self.h, "finish", result="rejected", **key)
         self.assertEqual(self.req(self.a, "put", item=key["item"], body="hello"), {"state": "rejected"})
+
+    def test_capacity_and_racing_claim(self):
+        self.app.mailbox_cap = 1
+        copy = self.another_app(mailbox_cap=1)
+        self.req(self.a, "put", item="one", body="hi")
+        self.req(self.a, "put", item="one", body="hi")
+        self.req(self.a, "put", 429, item="two", body="hi")
+        self.req(self.b, "put", item="two", body="hi")
+        self.req(self.h, "put", employee=A1, item="two", body="hi")
+        barrier = threading.Barrier(2, timeout=5)
+        results = []
+
+        def claim(app):
+            try:
+                barrier.wait()
+                res = call(app, "POST", HUB, json.dumps(dict(op="claim", employee=A1, item="one")), bearer(self.h))
+                results.append((res.code, res.json().get("permit")))
+            finally:
+                app.close()
+
+        threads = [threading.Thread(target=claim, args=(app,), daemon=True) for app in (self.app, copy)]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join(10)
+            self.assertFalse(thread.is_alive())
+        self.assertEqual(sorted(results), [(200, True), (409, None)])
+        self.req(self.a, "put", item="two", body="hi")
 
     def test_invalid(self):
         for body in ("[]", "{", '{"op":"poll","op":"poll"}', '{"op":"poll","tenant":"x"}'):
