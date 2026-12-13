@@ -33,7 +33,7 @@ def _file(service, projectpush, project, name, path):
         raise SystemExit("project preflight: %s invalid bundle" % name)
 
 
-def _server(service, conninfo, tenant, project):
+def _server(service, conninfo, tenant, project, *, reuse):
     try:
         ps = service.open_server_project(conninfo, tenant, project, create=False)
     except LookupError as exc:
@@ -45,6 +45,8 @@ def _server(service, conninfo, tenant, project):
         snapshot = service._server_rows(ps.backend)
     finally:
         ps.close()
+    if reuse and not snapshot["grants_on"]:
+        raise SystemExit("project preflight: stop; server grants not enforced")
     return ([(r, snapshot["sources"].get(r[1], b"")) for r in snapshot["rows"]],
             {employee: mode for employee, mode, *_ in snapshot["grants"]},
             {k: (payload, ids) for k, payload, ids in snapshot["keys"]})
@@ -78,7 +80,7 @@ def report(service, conninfo, args, out):
     if not all(hasattr(service, attr) for attr in ("_row", "_server_rows", "open_server_project")):
         raise SystemExit("project preflight: use the engine at PROJECTS_PIN")
     histories = {}
-    server = _server(service, conninfo, args.tenant, args.project)
+    server = _server(service, conninfo, args.tenant, args.project, reuse=args.reuse)
     if server is not None:
         histories["server"] = server
     for i, path in enumerate(args.files, 1):
@@ -97,4 +99,19 @@ def report(service, conninfo, args, out):
             failures.append(line)
     if failures:
         raise SystemExit("project preflight: stop; first conflict: " + failures[0])
+    if args.reuse:
+        # Pairwise comparison already excluded forks and mismatched values.
+        if server is None:
+            raise SystemExit("project preflight: stop; server missing")
+        rows, grants, keys = server
+        for name, (log, modes, retries) in histories.items():
+            if len(log) != len(rows):
+                raise SystemExit("project preflight: stop; %s log length differs from server" % name)
+            if modes.keys() - grants.keys():
+                raise SystemExit("project preflight: stop; server missing grant from %s" % name)
+            if retries.keys() - keys.keys():
+                raise SystemExit("project preflight: stop; server missing key from %s" % name)
+        print("Read only. Review server-only grants and keys. For these files skip import; "
+              "confirm each unchanged laptop with its own file.", file=out)
+        return
     print("Read only. Review grants and keys before selecting one history. No merge or import performed.", file=out)

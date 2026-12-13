@@ -903,6 +903,7 @@ def parser():
     t.set_defaults(func=cmd_project_add, cmd_name="project add")
     t = project.add_parser("preflight", help="compare laptop bundles and the server before importing (read only)")
     t.add_argument("tenant"); t.add_argument("project"); t.add_argument("files", nargs="+", metavar="FILE")
+    t.add_argument("--reuse", action="store_true", help="require equal logs and all laptop grants and keys on server")
     t.set_defaults(func=cmd_project_preflight, cmd_name="project preflight")
     t = project.add_parser("import", help="FILE: a bundle from `synthetics project push P --out` (storage P5a); "
                                           "makes P closed if missing, into an empty log or --resume over an equal "

@@ -146,3 +146,16 @@ class Preflight(Import):
         self.imp()
         with self.assertRaisesRegex(SystemExit, "divergent"):
             self.reuse(self.altered("source", bytes_b64="YQ=="))
+
+    def test_reuse_requires_server_grants_enforced(self):
+        from unittest.mock import patch
+        self.imp()
+        service = self.E["service"]
+        read = service._server_rows
+
+        def open_snapshot(backend):
+            return dict(read(backend), grants_on=False)
+
+        with patch.object(service, "_server_rows", open_snapshot):
+            with self.assertRaisesRegex(SystemExit, "not enforced"):
+                self.reuse(self.bundle)
