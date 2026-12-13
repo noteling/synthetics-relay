@@ -121,6 +121,11 @@ What each login may do:
   transaction, and `relay_app` sees and writes only that tenant's rows. Every query also names the tenant.
 
 ## Operator commands
+
+For the separate Pennant hub and laptop credentials, queue lifetime and
+schema 3 upgrade see [Pennant transport](pennant.md). Mail rules below
+apply to mail only; tenant deletion also removes Pennant queues.
+
 All take `--data DIR` first (in the container: `docker exec <c> python -m relay --data /data ...`), or, for
 Postgres, `--pg-conninfo-file FILE` with the owner file.
 
