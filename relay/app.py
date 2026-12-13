@@ -1,7 +1,7 @@
 """WSGI app. Plain callable: tests call it in-process; `serve` runs it under waitress behind a TLS proxy.
 
-Every route but GET /v1/health (corp deploy CD2: no token, no tenant data) needs a `relay` bearer token. The tenant
-and the employee come only from that token (tenancy.scope_for); no handler reads a tenant or sender from the URL,
+Every route but GET /v1/health (corp deploy CD2: no token, no tenant data) needs a route-specific bearer token. The tenant
+and the principal come only from that token (tenancy.scope_for); no handler reads a tenant or sender from the URL,
 query or body. The project memory routes (/v1/project..., /v1/runs/...; storage P3b) are relay/projects.py: the same
 token, clock and rate checks, then the engine's projectservice on a Postgres relay, 404 projects_disabled otherwise.
 """
@@ -19,7 +19,7 @@ from collections import namedtuple
 from datetime import datetime, timezone
 from urllib.parse import parse_qs
 
-from . import projects, tenancy
+from . import pennant, projects, tenancy
 from .core import LEASE_S, MAILBOX_CAP, MESSAGE_RE, check_lease
 from .storage import open_storage
 from .storage.postgres import psycopg
@@ -147,7 +147,22 @@ def _status(app, scope, environ):
     return scope.store.status(ids, scope.token["label"])
 
 
+def _pennant(app, scope, environ):
+    length = _length(environ, pennant.MAX_REQUEST)
+    raw = environ["wsgi.input"].read(length)
+    if len(raw) != length:
+        raise HTTPError(400, "incomplete body")
+    try:
+        return pennant.handle(scope, raw)
+    except ValueError:
+        raise HTTPError(400, "invalid Pennant request") from None
+    except pennant.Conflict:
+        raise HTTPError(409, "item conflict or invalid transition") from None
+
+
 ROUTES = [
+    Route("POST", "/v1/pennant/hub", _pennant, "pennant-hub"),
+    Route("POST", "/v1/pennant/employee", _pennant, "pennant"),
     Route("POST", "/v1/send", _send, "relay"),
     Route("GET", "/v1/inbox", _inbox, "relay"),
     Route("POST", "/v1/ack", _ack, "relay"),
@@ -313,7 +328,8 @@ class App(object):
                         and isinstance(payload, dict) and not payload.get("replayed")):
                     self.fault("project_append", list(payload.get("ids") or []))
                 return status, payload, headers
-            scope.store.sweep(now)
+            if route.auth == "relay":
+                scope.store.sweep(now)
             return 200, route.handler(self, scope, environ), []
         except HTTPError as exc:
             return exc.status, {"error": str(exc)}, exc.headers

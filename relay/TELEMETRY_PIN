@@ -25,7 +25,7 @@ subst {token_id, tenant_id, kind, label} => {token_id, tenant_id, kind, label, h
 subst "label": row[3]} => "label": row[3], "host": row[4]}
 # Changed on purpose, not compared (see relay/tenancy.py docstring):
 #   Control.__init__/add_tenant (one relay.sqlite3 file; the backend's _prepare; a tenant is a row only),
-#   Control.issue_token (kind relay, rly_ prefix, employee label, host column), Control.delete_tenant (the backend's
+#   Control.issue_token (relay, pennant, pennant-hub; rly_ prefix, employee or hub label, host), Control.delete_tenant (the backend's
 #   _delete_tenant_rows, then _forget_bodies), scope_for (bearer only, no viewer/cookie path). Telemetry's
 #   CONTROL_SCHEMA has no copy here: the tenants and tokens tables (tokens.host; no viewers/sessions) are created by
 #   migration 1 of relay/storage/sqlite.py, and of relay/storage/postgres.py for Postgres.

@@ -18,6 +18,7 @@ import sys
 from datetime import datetime, timezone
 from urllib.parse import urlsplit
 
+from .tenancy import TOKEN_KINDS
 from .storage import SchemaError
 from .storage.sqlite import SqliteStorage
 
@@ -144,8 +145,9 @@ def cmd_token_issue(args, out, stdin):
 
 def cmd_token_list(args, out, stdin):
     for t in _with_control(args, lambda c: c.tokens(args.tenant)):
-        print("%s\t%s\t%s\t%s%s" % (t["id"], t["label"], t["host"], t["created_at"],
-                                    "\trevoked " + t["revoked_at"] if t["revoked_at"] else ""), file=out)
+        role = "" if t["kind"] == "relay" else "\t" + t["kind"]
+        print("%s\t%s\t%s\t%s%s%s" % (t["id"], t["label"], t["host"], t["created_at"],
+                                    "\trevoked " + t["revoked_at"] if t["revoked_at"] else "", role), file=out)
 
 
 def cmd_token_revoke(args, out, stdin):
@@ -843,8 +845,9 @@ def parser():
     t.set_defaults(func=cmd_tenant_retention, cmd_name="tenant retention")
 
     token = sub.add_parser("token").add_subparsers(dest="sub", required=True)
-    t = token.add_parser("issue"); t.add_argument("tenant"); t.add_argument("kind", choices=["relay"])
-    t.add_argument("employee"); t.add_argument("--host", required=True, help="label of the computer")
+    t = token.add_parser("issue"); t.add_argument("tenant"); t.add_argument("kind", choices=TOKEN_KINDS)
+    t.add_argument("employee", help="employee ID, or literal hub for pennant-hub")
+    t.add_argument("--host", required=True, help="label of the computer")
     t.set_defaults(func=cmd_token_issue, cmd_name="token issue")
     t = token.add_parser("list"); t.add_argument("tenant"); t.set_defaults(func=cmd_token_list, cmd_name="token list")
     t = token.add_parser("revoke", help="reads the token from stdin")
