@@ -2,7 +2,7 @@
 
 Copied from telemetry/store.py (Control: tenants and tokens), telemetry/auth.py (bearer path) and
 telemetry/contract.py (format_ts/parse_ts) at the commit in TELEMETRY_PIN. Differences, all listed in TELEMETRY_PIN and checked by tests/test_parity.py:
-- one token kind, `relay`, issued per (employee, host): the label is the employee ID and a `host` column names the
+- relay and pennant issued per (employee, host); pennant-hub uses literal hub instead of employee: the label is the employee ID and a `host` column names the
   computer, so one host's token can be revoked alone;
 - no viewers, sessions or cookies (the relay has no HTML; visibility belongs to telemetry);
 - token prefix `rly_` instead of `tlm_`;
@@ -25,7 +25,7 @@ TENANT_ID_RE = re.compile(r"^t_[0-9a-f]{16}$")
 EMPLOYEE_RE = re.compile(r"^employee-[0-9a-f]{32}$")
 HOST_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
 # Always .fullmatch: re.match with `$` accepts one trailing "\n" (relay #8). The patterns keep telemetry's text.
-TOKEN_KINDS = ("relay",)
+TOKEN_KINDS = ("relay", "pennant", "pennant-hub")
 
 DB_FILE = "relay.sqlite3"
 # The tenants and tokens tables are created by migration 1 (relay/storage/sqlite.py), with telemetry's columns.
@@ -92,7 +92,10 @@ class Control(object):
     def issue_token(self, tenant_id, kind, label, host=None):
         if kind not in TOKEN_KINDS:
             raise ValueError("token kind must be one of %s" % ", ".join(TOKEN_KINDS))
-        if not EMPLOYEE_RE.fullmatch(label or ""):
+        if kind == "pennant-hub":
+            if label != "hub":
+                raise ValueError("pennant-hub requires literal hub in place of an employee")
+        elif not EMPLOYEE_RE.fullmatch(label or ""):
             raise ValueError("label must be an employee ID (employee-<32 hex>)")
         if not HOST_RE.fullmatch(host or ""):
             raise ValueError("--host: letters, digits and . _ -, at most 64")
@@ -155,8 +158,8 @@ class Control(object):
     def tokens(self, tenant_id):
         """Token rows without secrets (only ids, labels, hosts and times)."""
         return [{"id": r[0], "label": r[1], "host": r[2], "created_at": r[3], "revoked_at": r[4],
-                 "last_used_at": r[5]} for r in self.conn.execute(
-            "SELECT id, source_label, host, created_at, revoked_at, last_used_at FROM tokens WHERE tenant_id = ? "
+                 "last_used_at": r[5], "kind": r[6]} for r in self.conn.execute(
+            "SELECT id, source_label, host, created_at, revoked_at, last_used_at, kind FROM tokens WHERE tenant_id = ? "
             "ORDER BY created_at, id", (tenant_id,))]
 
 
@@ -191,7 +194,7 @@ def bearer_token(environ):
 
 
 def scope_for(environ, control, need, now=None):
-    """need: 'relay'. 401 = no valid credential, 403 = valid credential of the wrong type."""
+    """need: exact route token kind. 401 = no valid credential, 403 = valid credential of the wrong type."""
     token = bearer_token(environ)
     if token is None:
         raise AuthError(401, "missing bearer token")

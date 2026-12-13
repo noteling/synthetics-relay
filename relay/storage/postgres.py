@@ -377,7 +377,10 @@ class PostgresStorage(Storage):
     def issue_token(self, tenant_id, kind, label, host=None):
         if kind not in TOKEN_KINDS:
             raise ValueError("token kind must be one of %s" % ", ".join(TOKEN_KINDS))
-        if not EMPLOYEE_RE.fullmatch(label or ""):
+        if kind == "pennant-hub":
+            if label != "hub":
+                raise ValueError("pennant-hub requires literal hub in place of an employee")
+        elif not EMPLOYEE_RE.fullmatch(label or ""):
             raise ValueError("label must be an employee ID (employee-<32 hex>)")
         if not HOST_RE.fullmatch(host or ""):
             raise ValueError("--host: letters, digits and . _ -, at most 64")
@@ -401,8 +404,8 @@ class PostgresStorage(Storage):
 
     def tokens(self, tenant_id):
         return [{"id": r[0], "label": r[1], "host": r[2], "created_at": _ts(r[3]), "revoked_at": _ts(r[4]),
-                 "last_used_at": _ts(r[5])} for r in self.conn.execute(
-            "SELECT id, source_label, host, created_at, revoked_at, last_used_at FROM tokens WHERE tenant_id = %s "
+                 "last_used_at": _ts(r[5]), "kind": r[6]} for r in self.conn.execute(
+            "SELECT id, source_label, host, created_at, revoked_at, last_used_at, kind FROM tokens WHERE tenant_id = %s "
             "ORDER BY created_at, id", (tenant_id,))]
 
     def lookup(self, token):
