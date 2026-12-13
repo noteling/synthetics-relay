@@ -31,9 +31,12 @@ import secrets
 import threading
 from datetime import datetime, timedelta, timezone
 
+from contextlib import contextmanager
+
 from .. import core, tenancy
 from ..core import Reject, ack_event_ok, canonical, correlate, valid_ack, validate_envelope
 from ..tenancy import EMPLOYEE_RE, HOST_RE, TENANT_ID_RE, TOKEN_KINDS, format_ts, token_sha
+from . import pennant
 from .base import SchemaError, Storage, TenantView
 from .sqlite import migration_sha
 
@@ -68,7 +71,7 @@ BOOTSTRAP_SQL = (
 # Tenant tables with Row Level Security and the app's rights on them.
 RLS_TABLES = ("routes", "message_ids", "messages", "questions", "counters")
 # delete_tenant removes these rows, children first, before the tokens and the tenant.
-TENANT_TABLES = ("questions", "messages", "message_ids", "routes", "counters")
+TENANT_TABLES = ("pennant", "questions", "messages", "message_ids", "routes", "counters")
 
 
 def _policy(table):
@@ -126,6 +129,12 @@ MIGRATIONS = (
         "CREATE TABLE rate_buckets (token_id text PRIMARY KEY, level double precision NOT NULL, "
         "updated_at timestamptz NOT NULL)",
         "GRANT SELECT, INSERT, UPDATE ON rate_buckets TO relay_app",
+    )),
+    (3, "Pennant queue", pennant.schema("BIGSERIAL") + (
+        "ALTER TABLE pennant ENABLE ROW LEVEL SECURITY",
+        _policy("pennant"),
+        "GRANT SELECT, INSERT, UPDATE (state, body) ON pennant TO relay_app",
+        "GRANT USAGE ON SEQUENCE pennant_seq_seq TO relay_app",
     )),
 )
 
@@ -525,6 +534,14 @@ class PostgresTenant(TenantView):
         """A transaction scoped to this tenant (Row Level Security)."""
         tx = _TenantTx(self.conn, self.tenant_id)
         return tx
+
+    def pennant(self):
+        return pennant.Queue(self.tenant_id, self._pennant_tx)
+
+    @contextmanager
+    def _pennant_tx(self):
+        with self._tx() as conn:
+            yield lambda sql, args: conn.execute(sql.replace("?", "%s"), args)
 
     def counter(self, employee, name):
         with self._tx() as conn:
