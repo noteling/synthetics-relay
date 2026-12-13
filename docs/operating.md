@@ -390,7 +390,7 @@ Once, after deploy steps 1-4:
    If a laptop fails before shared work resumes, keep everyone stopped. Either finish confirmation
    or, for a coordinated rollback before new writes, remove company.json from every home and restore
    each renamed log from that root's recorded .pushed file (including company if confirmed). Never
-   overwrite an existing log. Keep the server copy offline and review grants before retrying.
+   overwrite an existing log. Check the destination is absent first, use `mv -n`, and verify the move. Keep the server copy offline and review grants before retrying.
    After new writes use step 6 and the company export below instead; old backups lack those writes.
 
    `project import TENANT P FILE --by LABEL [--resume]` reads the bundle first and refuses one for another project
