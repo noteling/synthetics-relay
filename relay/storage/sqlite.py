@@ -22,9 +22,12 @@ import stat
 import time
 from datetime import timedelta
 
+from contextlib import contextmanager
+
 from .. import core, tenancy
 from ..core import Reject, ack_event_ok, canonical, correlate, valid_ack, validate_envelope
 from ..tenancy import EMPLOYEE_RE, TENANT_ID_RE, _connect, format_ts
+from . import pennant
 from .base import LegacyLayout, SchemaError, Storage, TenantView
 
 LEGACY_NAMES = ("control.sqlite3", "tenants")
@@ -61,6 +64,7 @@ MIGRATIONS = (
         "ALTER TABLE tenants ADD COLUMN retention_days INTEGER",
         "CREATE TABLE rate_buckets (token_id TEXT PRIMARY KEY, level REAL NOT NULL, updated_at TEXT NOT NULL)",
     )),
+    (3, "Pennant queue", pennant.schema("INTEGER")),
 )
 
 # How long opening waits for another process that is switching a brand-new file to WAL (the same as _connect's
@@ -69,7 +73,7 @@ MIGRATIONS = (
 OPEN_WAIT_S = 30.0
 
 # Tenant tables, children first: delete_tenant removes these rows before the tokens and the tenant.
-TENANT_TABLES = ("questions", "envelopes", "routes", "counters")
+TENANT_TABLES = ("pennant", "questions", "envelopes", "routes", "counters")
 
 
 def migration_sha(statements):
@@ -338,6 +342,15 @@ class SqliteTenant(TenantView):
 
     def _rollback(self):
         self.conn.execute("ROLLBACK")
+
+    def pennant(self):
+        return pennant.Queue(self.tenant_id, self._pennant_tx)
+
+    @contextmanager
+    def _pennant_tx(self):
+        with self.conn:
+            self._tx()
+            yield self.conn.execute
 
     def counter(self, employee, name):
         row = self.conn.execute("SELECT n FROM counters WHERE tenant_id = ? AND employee = ? AND name = ?",

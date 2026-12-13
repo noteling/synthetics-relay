@@ -121,6 +121,9 @@ class TenantView(object):
 
     tenant_id = None
 
+    def pennant(self):
+        raise NotImplementedError
+
     def send(self, lines, label, now, mailbox_cap):
         raise NotImplementedError
 
