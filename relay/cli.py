@@ -536,7 +536,8 @@ def cmd_project_grant(args, out, stdin):
     service, ps = _owner_project(args)
     try:
         ps.grant(args.employee, args.mode, by="relay-owner")
-    except service.ProjectError as exc:
+    # relay_app cannot grant; other database errors are not owner refusals.
+    except (service.ProjectError, service.pg.psycopg.errors.InsufficientPrivilege) as exc:
         raise SystemExit("%s: %s" % (args.cmd_name, exc))
     finally:
         ps.close()
@@ -637,7 +638,8 @@ def cmd_company_grant(args, out, stdin):
     service, cs = _owner_company(args)
     try:
         cs.grant(args.employee, args.mode, by="relay-owner")
-    except service.ProjectError as exc:
+    # relay_app cannot grant; other database errors are not owner refusals.
+    except (service.ProjectError, service.pg.psycopg.errors.InsufficientPrivilege) as exc:
         raise SystemExit("%s: %s" % (args.cmd_name, exc))
     finally:
         cs.close()

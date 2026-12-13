@@ -11,11 +11,21 @@ class ProjectError(Exception):
     pass
 
 
+class DatabaseError(Exception):
+    pass
+
+
+class InsufficientPrivilege(DatabaseError):
+    pass
+
+
 class GrantErrors(unittest.TestCase):
     def check_grant(self, scope, error):
         store = mock.Mock()
         store.grant.side_effect = error
         engine = mock.Mock(ProjectError=ProjectError)
+        engine.pg.psycopg.Error = DatabaseError
+        engine.pg.psycopg.errors.InsufficientPrivilege = InsufficientPrivilege
         engine.open_company.return_value = engine.open_server_project.return_value = store
         command = getattr(cli, "cmd_%s_grant" % scope)
         args = SimpleNamespace(cmd_name=scope + " grant", project="p", tenant="t",
@@ -47,3 +57,9 @@ class GrantErrors(unittest.TestCase):
 
     def test_company_refusal(self):
         self.check_grant("company", ProjectError("bad mode"))
+
+    def test_project_database_bug(self):
+        self.check_grant("project", DatabaseError("unexpected"))
+
+    def test_company_database_bug(self):
+        self.check_grant("company", DatabaseError("unexpected"))
