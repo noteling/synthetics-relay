@@ -19,7 +19,7 @@ def _unique(pairs):
     return result
 
 
-def handle(scope, raw):
+def handle(scope, raw, cap):
     try:
         data = json.loads(raw.decode("utf-8"), object_pairs_hook=_unique)
     except RecursionError:
@@ -47,7 +47,7 @@ def handle(scope, raw):
             raise ValueError
         body.encode("utf-8")  # reject lone surrogates before storage
         try:
-            return {"state": q.put(write, employee, item, body)}
+            return {"state": q.put(write, employee, item, body, cap)}
         except ValueError:
             raise Conflict from None
     if op == "status" and not data:

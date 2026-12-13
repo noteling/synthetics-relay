@@ -347,7 +347,7 @@ class SqliteTenant(TenantView):
         return pennant.Queue(self.tenant_id, self._pennant_tx)
 
     @contextmanager
-    def _pennant_tx(self):
+    def _pennant_tx(self, mailbox=None):
         with self.conn:
             self._tx()
             yield self.conn.execute

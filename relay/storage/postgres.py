@@ -542,8 +542,12 @@ class PostgresTenant(TenantView):
         return pennant.Queue(self.tenant_id, self._pennant_tx)
 
     @contextmanager
-    def _pennant_tx(self):
+    def _pennant_tx(self, mailbox=None):
         with self._tx() as conn:
+            if mailbox:
+                # Serialize admission to one queue across copies (SQLite uses BEGIN IMMEDIATE).
+                conn.execute("SELECT pg_advisory_xact_lock(%s, hashtext(%s))",
+                             (0x70656E, ":".join((self.tenant_id,) + mailbox)))
             yield lambda sql, args: conn.execute(sql.replace("?", "%s"), args)
 
     def counter(self, employee, name):

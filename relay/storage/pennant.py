@@ -5,6 +5,10 @@ commit uncertain BEFORE returning the permit, even if the response gets lost.
 import hashlib
 
 
+class Full(Exception):
+    pass
+
+
 def schema(sequence):
     return (
         "CREATE TABLE pennant (seq " + sequence + " PRIMARY KEY, tenant_id TEXT NOT NULL REFERENCES tenants(id), "
@@ -23,14 +27,19 @@ class Queue:
 
     _key = " WHERE tenant_id=? AND direction=? AND employee=? AND item=?"
 
-    def put(self, direction, employee, item, body):
+    def put(self, direction, employee, item, body, cap=1000):
         """Body is canonical text. Keep only its fingerprint after consumption."""
         digest = hashlib.sha256(body.encode()).hexdigest()
         key = self.tenant, direction, employee, item
-        with self._transaction() as run:
-            run("INSERT INTO pennant (tenant_id,direction,employee,item,digest,body) "
+        with self._transaction((direction, employee)) as run:
+            inserted = run("INSERT INTO pennant (tenant_id,direction,employee,item,digest,body) "
                 "VALUES (?,?,?,?,?,?) ON CONFLICT (tenant_id,direction,employee,item) DO NOTHING",
-                key + (digest, body))
+                key + (digest, body)).rowcount
+            if inserted:
+                pending = run("SELECT count(*) FROM pennant WHERE tenant_id=? AND direction=? "
+                              "AND employee=? AND state='pending'", key[:3]).fetchone()[0]
+                if pending > cap:
+                    raise Full  # rollback only new items; retries work even when full
             stored, state = run("SELECT digest,state FROM pennant" + self._key, key).fetchone()
             if stored != digest:
                 raise ValueError("item already used for different content")
