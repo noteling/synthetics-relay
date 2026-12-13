@@ -22,6 +22,7 @@ from urllib.parse import parse_qs
 from . import pennant, projects, tenancy
 from .core import LEASE_S, MAILBOX_CAP, MESSAGE_RE, check_lease
 from .storage import open_storage
+from .storage.pennant import Full as PennantFull
 from .storage.postgres import psycopg
 from .storage.sqlite import migration_sha
 
@@ -153,7 +154,9 @@ def _pennant(app, scope, environ):
     if len(raw) != length:
         raise HTTPError(400, "incomplete body")
     try:
-        return pennant.handle(scope, raw)
+        return pennant.handle(scope, raw, app.mailbox_cap)
+    except PennantFull:
+        raise HTTPError(429, "Pennant mailbox full", [("Retry-After", "30")]) from None
     except ValueError:
         raise HTTPError(400, "invalid Pennant request") from None
     except pennant.Conflict:
